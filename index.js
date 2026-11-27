@@ -33,7 +33,7 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - Gender
 - Species or ethnicity
 - Birthday
-- Job or role
+- Occupation
 - Lives in
 - Social standing: class, rank, wealth, or reputation
 
@@ -66,7 +66,7 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - Reason behind it
 - What stands in the way
 
-## HISTORY
+## BACKGROUND
 - Where they come from
 - Family
 - Turning points+: one past event that shaped them per item
@@ -88,7 +88,7 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - Bad at
 * One item per skill or talent; use a short skill name as the label
 
-## PEOPLE
+## RELATIONSHIPS
 - {{user}}: how they see and treat {{user}}
 * One item per other person or group; use their name as the label
 
@@ -118,9 +118,12 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - Turn-ons: comma-separated
 - Limits
 
-## ODDS AND ENDS
+## TRIVIA
 * Small concrete facts that fit nowhere else; use a short topic as the label
 `;
+
+/** Built-in section titles of earlier versions and the titles that replaced them. */
+const LEGACY_SECTION_TITLES = { 'history': 'BACKGROUND', 'people': 'RELATIONSHIPS', 'odds and ends': 'TRIVIA' };
 
 const DEFAULT_NAME_GUIDE = [
     'Choose grounded names that fit the setting\'s culture, era, and social class\u2014names real people there would plausibly bear.',
@@ -196,7 +199,7 @@ const defaultSettings = Object.freeze({
     loreTokens: 300,
     lorePending: {},
     loreDismissed: {},
-    defaultsVersion: 5,
+    defaultsVersion: 6,
     template: DEFAULT_TEMPLATE,
     blocked: {},
 });
@@ -245,6 +248,18 @@ function getSettings() {
     if (!fresh && !(s.defaultsVersion >= 5)) {
         if (LEGACY_CHAR_GUIDES.includes(s.charGuideText)) s.charGuideText = DEFAULT_CHAR_GUIDE;
         s.defaultsVersion = 5;
+    }
+    if (!fresh && !(s.defaultsVersion >= 6)) {
+        // Renamed built-in sections. Rewrites only the untouched heading lines of a saved template.
+        const titles = parseTemplate(s.template).map(sec => norm(sec.title));
+        s.template = String(s.template ?? '').replace(
+            /^(##[ \t]*)(HISTORY|PEOPLE|ODDS AND ENDS)((?:[ \t]*\[\s*18\s*\+\s*\])?[ \t]*)$/gm,
+            (line, head, title, tail) => {
+                const renamed = LEGACY_SECTION_TITLES[norm(title)];
+                return titles.includes(norm(renamed)) ? line : head + renamed + tail;
+            },
+        );
+        s.defaultsVersion = 6;
     }
     return s;
 }
@@ -452,6 +467,11 @@ function parseSheet(content, tpl) {
             inSeeds = norm(title) === norm(SEED_TITLE);
             if (inSeeds) { sec = null; continue; }
             sec = tpl.find(s => norm(s.title) === norm(title)) ?? null;
+            if (!sec) {
+                // Sheets written before a built-in section was renamed keep their data under the new title.
+                const renamed = LEGACY_SECTION_TITLES[norm(title)];
+                if (renamed) sec = tpl.find(s => norm(s.title) === norm(renamed)) ?? null;
+            }
             if (!sec) extraBlock = [line];
             continue;
         }
