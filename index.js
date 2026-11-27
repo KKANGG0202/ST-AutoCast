@@ -43,9 +43,9 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - Hair
 - Eyes
 - Skin and marks: scars, tattoos, piercings, birthmarks
-- Typical outfit
+- Typical outfit: how they usually dress, not what they wore in one scene
 - Voice: how the voice sounds
-- Smell
+- Smell: their usual scent, not a passing smell from one scene
 - First impression: what a stranger notices first
 
 ## PERSONALITY
@@ -74,9 +74,9 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - Where things stand with {{user}} now
 
 ## EVERYDAY LIFE
-- A normal day
+- A normal day: their usual routine, not the events of one day in the story
 - Free time: hobbies and pastimes
-- Food and drink
+- Food and drink: lasting tastes and habits, not a single meal
 - Home and belongings: where and how they live, plus the few possessions that say something about them; not an inventory of a room seen in one scene
 - Money: how they earn it and how they handle it
 
@@ -86,7 +86,7 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 
 ## ABILITIES
 - Bad at
-* One item per skill or talent; use a short skill name as the label
+* One item per skill or talent they clearly have, shown by training, a job, or repeated use; not something they merely did once. Use a short skill name as the label
 
 ## RELATIONSHIPS
 - {{user}}: how they see and treat {{user}}
@@ -108,24 +108,37 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - Chest
 - Genitals
 - Sensitive spots
-- How the body reacts
+- How the body reacts: their typical physical responses, not a single moment
 
 ## INTIMACY
 - Experience
 - In love: how they court and show affection
 - In bed: behavior and temperament
 - Preferred role
-- Turn-ons: comma-separated
-- Limits
+- Turn-ons: comma-separated; only what clearly works for them, not one passing reaction
+- Limits: what they refuse or cannot stand, as stated or clearly shown
 
 ## TRIVIA
-* Small concrete facts that fit nowhere else; use a short topic as the label
+* Small lasting facts that say something about them and fit nowhere else; not passing details of a scene. Use a short topic as the label
 `;
 
 /** Built-in section titles of earlier versions and the titles that replaced them. */
 const LEGACY_SECTION_TITLES = { 'history': 'BACKGROUND', 'people': 'RELATIONSHIPS', 'odds and ends': 'TRIVIA' };
 /** Built-in field labels of earlier versions and the labels that replaced them. */
 const LEGACY_FIELD_LABELS = { 'wants right now': 'Current goal' };
+
+/** Built-in template lines that gained a hint against recording one scene: [earlier line, current line]. */
+const TEMPLATE_HINT_UPGRADES = [
+    ['- Typical outfit', '- Typical outfit: how they usually dress, not what they wore in one scene'],
+    ['- Smell', '- Smell: their usual scent, not a passing smell from one scene'],
+    ['- A normal day', '- A normal day: their usual routine, not the events of one day in the story'],
+    ['- Food and drink', '- Food and drink: lasting tastes and habits, not a single meal'],
+    ['* One item per skill or talent; use a short skill name as the label', '* One item per skill or talent they clearly have, shown by training, a job, or repeated use; not something they merely did once. Use a short skill name as the label'],
+    ['- How the body reacts', '- How the body reacts: their typical physical responses, not a single moment'],
+    ['- Turn-ons: comma-separated', '- Turn-ons: comma-separated; only what clearly works for them, not one passing reaction'],
+    ['- Limits', '- Limits: what they refuse or cannot stand, as stated or clearly shown'],
+    ['* Small concrete facts that fit nowhere else; use a short topic as the label', '* Small lasting facts that say something about them and fit nowhere else; not passing details of a scene. Use a short topic as the label'],
+];
 
 const DEFAULT_NAME_GUIDE = [
     'Choose grounded names that fit the setting\'s culture, era, and social class\u2014names real people there would plausibly bear.',
@@ -201,7 +214,7 @@ const defaultSettings = Object.freeze({
     loreTokens: 300,
     lorePending: {},
     loreDismissed: {},
-    defaultsVersion: 7,
+    defaultsVersion: 8,
     template: DEFAULT_TEMPLATE,
     blocked: {},
 });
@@ -271,6 +284,12 @@ function getSettings() {
             .replace(/^(## RELATIONSHIPS(?:[ \t]*\[\s*18\s*\+\s*\])?[ \t]*\n(?:-[^\n]*\n)*)\* One item per other person or group; use their name as the label[ \t]*$/m,
                 (_, head) => head + '* max 4: Only people or groups who matter to this character, such as family, close ties, rivals, superiors, or others they deal with again and again. Skip anyone merely mentioned or met in passing. One item per person or group; use their name as the label');
         s.defaultsVersion = 7;
+    }
+    if (!fresh && !(s.defaultsVersion >= 8)) {
+        // More hints against recording one scene. Rewrites only the untouched built-in lines of a saved template.
+        const upgrades = new Map(TEMPLATE_HINT_UPGRADES);
+        s.template = String(s.template ?? '').split('\n').map(line => upgrades.get(line.trimEnd()) ?? line).join('\n');
+        s.defaultsVersion = 8;
     }
     return s;
 }
@@ -606,7 +625,15 @@ function applyUpdate(sheet, tpl, update, { updateMode, listCap = 8, freeCap = 12
         existing.value = value;
         return 'free';
     }
-    if (store.free.length >= Math.min(freeCap, sec.freeMax ?? Infinity) || store.free.some(it => norm(it.value) === norm(value))) return false;
+    if (store.free.some(it => norm(it.value) === norm(value))) return false;
+    if (store.free.length >= Math.min(freeCap, sec.freeMax ?? Infinity)) {
+        // A group with its own item limit may trade an item for a better one once it is full.
+        const out = norm(oneLine(fromModel(update.replaces)));
+        const at = sec.freeMax && out ? store.free.findIndex(it => it.label && norm(it.label) === out) : -1;
+        if (at < 0) return false;
+        store.free[at] = { label, value };
+        return 'free';
+    }
     store.free.push({ label, value });
     return 'free';
 }
@@ -793,6 +820,7 @@ function buildPrompt({ tpl, roster, excerpt, excluded, blocked, slots, settings,
         lock
             ? '- Existing values are locked. Report only fields listed under EMPTY, new items for (list) fields, and new (free) items. Do not repeat already-recorded facts.'
             : '- You may overwrite an existing value only when the EXCERPT clearly shows the fact has changed or provides a concrete correction to a vague earlier entry. Never rephrase unchanged values.',
+        '- A (free) group marked "at most N items" may already be full on a character\'s current sheet. Only then, and only when the EXCERPT offers an item that clearly deserves the place more than one already there (a line that shows the character better, a person who matters more to them), report it with "replaces" set to the label of the existing item to drop. Never swap for something that is merely newer; when in doubt, report nothing for that group.',
         ...seedRule,
         '',
         ...roleLines,
@@ -813,6 +841,7 @@ function buildPrompt({ tpl, roster, excerpt, excluded, blocked, slots, settings,
         '',
         '## OUTPUT FORMAT',
         (loreLines.length ? '{"world":[{"kind":"place","name":"name as written in the story","aliases":[],"is_new":true,"text":"what the story established"}],"characters":[{' : '{"characters":[{') + '"name":"full name as used in the story","aliases":["other names or nicknames"],"titles":["forms of address used instead of the name"],"is_new":true,"meets_criteria":true,"role":null,"seeds":[],"revealed":[],"updates":[{"section":"SECTION TITLE","field":"field label","value":"text"}]}]}',
+        '- "replaces" is optional and goes inside one update, e.g. {"section":"SECTION TITLE","field":"new label","value":"text","replaces":"existing label"}. Use it only for a full (free) group as described above.',
         '- Copy "section" and "field" verbatim from the template (for (free) items, invent a concise English label).',
         '- Write "name", "aliases", and "titles" exactly as they appear in the story, in the same script. "titles" are forms of address specific to this character, such as a rank, job title, or kinship term; leave out generic ones that could mean anyone, like "sir" or "miss".',
         loreLines.length
