@@ -91,6 +91,24 @@
     word-break: keep-all;
 }
 
+#autocast_overlay .ac-pause {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 40px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ac-blue);
+    white-space: nowrap !important;
+    cursor: pointer;
+    user-select: none;
+}
+
+#autocast_overlay .ac-pause.is-paused {
+    color: var(--ac-warn);
+}
+
 #autocast_overlay .ac-x {
     flex: 0 0 auto;
     width: 40px;

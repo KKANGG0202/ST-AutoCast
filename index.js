@@ -1496,6 +1496,18 @@ function button(label, onclick, variant = '') {
     });
 }
 
+/** Header switch that pauses or resumes the whole extension. It drives the same setting as the switch in the settings tab. */
+function pauseControl() {
+    const on = !!getSettings().enabled;
+    const sw = switchEl(on, (value) => {
+        getSettings().enabled = value;
+        saveSettings();
+        renderWindow();
+    });
+    sw.setAttribute('aria-label', '확장 작동');
+    return switchLabel(`ac-pause${on ? '' : ' is-paused'}`, on ? '작동 중' : '멈춤', sw);
+}
+
 function newRoleDraft() {
     return { label: '', note: '', count: 1, typedLabel: '', typedNote: '', reviewedLabel: '', reviewedNote: '', review: false, busy: false };
 }
@@ -1570,6 +1582,7 @@ function renderWindow() {
                 el('div', { class: 'ac-title', text: 'Auto Cast' }),
                 el('div', { class: 'ac-sub', text: activeWorld() ? `기록하는 곳: ${activeWorld()}${s['worldName'] ? '' : ' (자동)'}` : '기록할 월드인포가 아직 없어요' }),
             ]),
+            pauseControl(),
             el('div', { class: 'ac-x', role: 'button', tabindex: '0', title: '닫기', 'aria-label': '닫기', onclick: closeWindow, text: '\u2715' }),
         ]),
         el('div', { class: 'ac-tabs', role: 'tablist' }, TABS.map(([id, label]) => el('div', {
@@ -2746,10 +2759,11 @@ function selectInput(key, options, after) {
     return select;
 }
 
-function toggle(key) {
+function toggle(key, onChange) {
     return switchEl(!!getSettings()[key], (value) => {
         getSettings()[key] = value;
         saveSettings();
+        onChange?.(value);
     });
 }
 
@@ -2811,7 +2825,7 @@ function renderSettingsTab(body) {
 
     body.append(
         group('기본', [
-            field('자동 분석', toggle('enabled')),
+            field('자동 분석', toggle('enabled', renderWindow)),
             field('기록할 월드인포', selectInput('worldName', [['', linkedWorld() ? `자동: ${linkedWorld()}` : '자동 (연결된 월드인포 없음)'], ...names.map(n => [n, n])], renderWindow),
                 '자동으로 두면 지금 봇에 연결된 월드인포에 기록해요. 봇에 없으면 채팅에 연결된 월드인포를 써요. 직접 고른 월드인포는 채팅에서 켜져 있어야 프롬프트에 들어가요.'),
             field('분석용 연결 프로필', selectInput('profileId', [['', '지금 채팅 모델'], ...profiles.map(p => [p.id, p.name || p.id])]),
