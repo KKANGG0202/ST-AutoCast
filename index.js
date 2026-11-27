@@ -61,7 +61,7 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - Under pressure: how they act when stressed, cornered, or angry
 
 ## DRIVE
-- Wants right now
+- Current goal: the larger aim that drives them, which may be a life goal; not an errand or plan that ends with the current scene or day
 - Wants in the long run
 - Reason behind it
 - What stands in the way
@@ -77,7 +77,7 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - A normal day
 - Free time: hobbies and pastimes
 - Food and drink
-- Home and belongings
+- Home and belongings: where and how they live, plus the few possessions that say something about them; not an inventory of a room seen in one scene
 - Money: how they earn it and how they handle it
 
 ## MANNERISMS
@@ -90,7 +90,7 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 
 ## RELATIONSHIPS
 - {{user}}: how they see and treat {{user}}
-* One item per other person or group; use their name as the label
+* max 4: Only people or groups who matter to this character, such as family, close ties, rivals, superiors, or others they deal with again and again. Skip anyone merely mentioned or met in passing. One item per person or group; use their name as the label
 
 ## WHAT THEY HIDE
 - Secrets+: one secret per item
@@ -124,6 +124,8 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 
 /** Built-in section titles of earlier versions and the titles that replaced them. */
 const LEGACY_SECTION_TITLES = { 'history': 'BACKGROUND', 'people': 'RELATIONSHIPS', 'odds and ends': 'TRIVIA' };
+/** Built-in field labels of earlier versions and the labels that replaced them. */
+const LEGACY_FIELD_LABELS = { 'wants right now': 'Current goal' };
 
 const DEFAULT_NAME_GUIDE = [
     'Choose grounded names that fit the setting\'s culture, era, and social class\u2014names real people there would plausibly bear.',
@@ -199,7 +201,7 @@ const defaultSettings = Object.freeze({
     loreTokens: 300,
     lorePending: {},
     loreDismissed: {},
-    defaultsVersion: 6,
+    defaultsVersion: 7,
     template: DEFAULT_TEMPLATE,
     blocked: {},
 });
@@ -260,6 +262,15 @@ function getSettings() {
             },
         );
         s.defaultsVersion = 6;
+    }
+    if (!fresh && !(s.defaultsVersion >= 7)) {
+        // Keeps sheets from turning into a scene log. Rewrites only the untouched built-in lines of a saved template.
+        s.template = String(s.template ?? '')
+            .replace(/^- Wants right now[ \t]*$/m, '- Current goal: the larger aim that drives them, which may be a life goal; not an errand or plan that ends with the current scene or day')
+            .replace(/^- Home and belongings[ \t]*$/m, '- Home and belongings: where and how they live, plus the few possessions that say something about them; not an inventory of a room seen in one scene')
+            .replace(/^(## RELATIONSHIPS(?:[ \t]*\[\s*18\s*\+\s*\])?[ \t]*\n(?:-[^\n]*\n)*)\* One item per other person or group; use their name as the label[ \t]*$/m,
+                (_, head) => head + '* max 4: Only people or groups who matter to this character, such as family, close ties, rivals, superiors, or others they deal with again and again. Skip anyone merely mentioned or met in passing. One item per person or group; use their name as the label');
+        s.defaultsVersion = 7;
     }
     return s;
 }
@@ -419,11 +430,14 @@ function parseSheet(content, tpl) {
         const store = sectionStore(sheet, sec);
         const head = item.head;
         const cont = item.cont.map(x => x.trim()).filter(Boolean);
-        const field = sec.fields.find(f => {
-            const l = norm(f.label);
-            const h = norm(head);
-            return h === l || h.startsWith(l + ':');
-        });
+        const h = norm(head);
+        const labelOf = (l) => (h === l || h.startsWith(l + ':'));
+        let field = sec.fields.find(f => labelOf(norm(f.label)));
+        if (!field) {
+            // Sheets written before a built-in field was renamed keep their value under the new label.
+            const old = Object.keys(LEGACY_FIELD_LABELS).find(labelOf);
+            if (old) field = sec.fields.find(f => norm(f.label) === norm(LEGACY_FIELD_LABELS[old]));
+        }
         if (field) {
             const colon = head.indexOf(':');
             const rest = colon >= 0 ? head.slice(colon + 1).trim() : '';
@@ -768,6 +782,9 @@ function buildPrompt({ tpl, roster, excerpt, excluded, blocked, slots, settings,
         '',
         '## WHAT TO WRITE',
         '- Record only facts explicitly stated or directly demonstrated in the EXCERPT. Do not infer, extrapolate, embellish, or treat unproven rumors/lies as objective fact.',
+        '- A sheet is a lasting profile, not a scene log. Record only what will still be true once the current scene or day is over. Skip passing moods, momentary states, errands, and plans that end within the scene or by the next day, unless they reveal or change something lasting about the character.',
+        '- Write each value as a standing trait or pattern, not a retelling of the EXCERPT. Name the habit, preference, or manner that the moment shows, and leave out who did what to whom in this scene.',
+        '- Fill a field only when the EXCERPT actually shows what that field asks about. A threat, a tease, a plan, or a single gesture is not evidence of how the character behaves in a situation that has not happened yet; leave that field empty until the story shows it.',
         '- Omit any field with no new information. Never output placeholder values like "unknown", "N/A", or "not mentioned".',
         '- Write values in concise third-person English (1\u20132 sentences max, single line, no line breaks). Exception: for quoted speech samples, keep the quote verbatim in its original language and write only the label in English.',
         `- The player character's lines are prefixed with ${USER_TOKEN}${playerName ? `, and the narrative refers to them as "${playerName}"` : ''}. Always refer to the player character as ${USER_TOKEN}, never by name.`,
