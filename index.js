@@ -26,6 +26,23 @@ function loreTitle(kind, name) {
 }
 const LORE_PENDING_MAX = 30;
 
+/** World base, the always-on core of a setting: [key, label written to World Info, label on screen, example] */
+const BASE_FIELDS = [
+    ['era', 'Era and setting', '시대와 배경', '예: 마법이 일상인 근세풍 왕국'],
+    ['premise', 'Core premise', '핵심 설정', '예: 귀족만 마법을 쓸 수 있고, 학교가 그 자격을 정한다'],
+    ['places', 'Key places', '주요 장소', '예: 왕립 마법학교, 수도, 국경의 숲'],
+    ['powers', 'Key powers', '주요 세력', '예: 왕실, 마탑, 상인 길드'],
+];
+/** Story direction, chosen per chat: [key, label on screen, example] */
+const TONE_FIELDS = [
+    ['genre', '장르', '예: 개그, 뽕빨'],
+    ['mood', '분위기', '예: 웃기고 어이없는, 가벼운'],
+    ['avoid', '피할 흐름', '예: 진지하고 무거운 드라마로 흘러가기'],
+];
+const BASE_TITLE = '[세계관 기초]';
+const BASE_HEAD = '# World setting';
+const WORLD_SYSTEM = 'You are a worldbuilding assistant for a roleplay story. You write compact setting notes for a narrator model to read. Output a single valid JSON object and nothing else, and never wrap it in markdown code fences.';
+
 const DEFAULT_TEMPLATE = `## IDENTITY
 - Name
 - Also called+: nicknames, titles, or other names people use for them
@@ -212,6 +229,9 @@ const defaultSettings = Object.freeze({
     loreKinds: { place: true, faction: true, item: true, rule: true, event: true },
     loreMax: 20,
     loreTokens: 300,
+    baseTokens: 400,
+    altKeys: true,
+    toneDepth: 4,
     lorePending: {},
     loreDismissed: {},
     defaultsVersion: 8,
@@ -918,6 +938,195 @@ function loreBody(content) {
     return String(content ?? '').split('\n').filter(l => !/^#\s/.test(l) && !/^Kind:\s/i.test(l)).join('\n').trim();
 }
 
+// ----- World base and story direction (pure parts) -----
+
+function baseContent(fields) {
+    const lines = BASE_FIELDS
+        .map(([key, label]) => [label, oneLine(fields?.[key])])
+        .filter(([, value]) => value)
+        .map(([label, value]) => `${label}: ${value}`);
+    return lines.length ? `${BASE_HEAD}\n${lines.join('\n')}\n` : '';
+}
+
+function parseBase(content) {
+    const out = {};
+    for (const line of String(content ?? '').split('\n')) {
+        const m = line.match(/^([^:#][^:]*):\s*(.+)$/);
+        if (!m) continue;
+        const hit = BASE_FIELDS.find(([, label]) => norm(label) === norm(m[1]));
+        if (hit) out[hit[0]] = m[2].trim();
+    }
+    return out;
+}
+
+function cleanTone(tone) {
+    return Object.fromEntries(TONE_FIELDS.map(([key]) => [key, oneLine(tone?.[key])]));
+}
+
+function hasTone(tone) {
+    return TONE_FIELDS.some(([key]) => oneLine(tone?.[key]));
+}
+
+/** The story direction as an instruction for the chat model. Empty string when nothing is set. */
+function buildToneBlock(tone) {
+    const t = cleanTone(tone);
+    if (!hasTone(t)) return '';
+    const lines = ['[Story direction \u2014 subtle baseline for this chat]'];
+    if (t.genre) lines.push(`Genre: ${t.genre}`);
+    if (t.mood) lines.push(`Mood: ${t.mood}`);
+    if (t.genre || t.mood) lines.push('Use this as the natural undercurrent for narration, pacing, and character reactions, while letting individual scenes breathe and shift organically.');
+    if (t.avoid) lines.push(`Avoid drifting on your own toward: ${t.avoid} (only go there if the player clearly steers the story that way).`);
+    return lines.join('\n');
+}
+
+/** True when a text is written mainly in a non-Latin script, i.e. typed in the user's own language rather than in English. */
+function mostlyForeign(text) {
+    const bare = String(text ?? '').replace(/\{\{user\}\}/gi, '');
+    const latin = (bare.match(/\p{Script=Latin}/gu) ?? []).length;
+    const other = (bare.match(/[^\p{Script=Latin}\P{L}]/gu) ?? []).length;
+    return other > 0 && other >= latin;
+}
+
+/** Prompt sections showing what the bot card and the rest of the book already say. `context` is { card, entries: [{ title, text }] }. */
+function contextLines(context) {
+    const entries = context?.entries ?? [];
+    return [
+        '## BOT CARD',
+        toModel(String(context?.card ?? '').trim()) || 'Empty.',
+        '',
+        '## OTHER WORLD INFO',
+        entries.length ? entries.map(e => `### ${e.title}\n${toModel(e.text)}`).join('\n') : 'None.',
+        '',
+    ];
+}
+const CONTEXT_RULE = '- BOT CARD and OTHER WORLD INFO show what this world already contains outside these notes. Match their genre, era, naming style, and facts. Never contradict them, and do not rewrite what they already cover.';
+
+/** Prompt asking how each name is written in the other language, so the keywords fire whichever language the chat is in. */
+function buildAltNamePrompt(names, lang) {
+    return [
+        'For each name in the JSON array below, give how the same name is written in the other language, so that a story told in either language mentions it.',
+        `- A name written in ${lang} or another non-Latin script: give its natural English form. Translate meaningful words (titles, kinds of place, organization names) and romanize personal names the usual way.`,
+        `- A name written in Latin script: give its natural ${lang} form, transliterating personal names and translating meaningful words.`,
+        '- Give one rendering, or two when both are in common use. Never invent a different name, add explanations, or return the input unchanged.',
+        '- Reply as {"t":[["..."],["...","..."]]} with exactly one array per input name, in the same order. Use an empty array when a name cannot be rendered.',
+        '',
+        JSON.stringify(names),
+    ].join('\n');
+}
+
+/** The names of an entry that still need a second-language keyword. */
+function altSources(entry) {
+    const meta = entry[TAG];
+    const done = Array.isArray(meta.altFor) ? meta.altFor : [];
+    const names = meta.type === 'lore'
+        ? [meta.name, ...(Array.isArray(entry.key) ? entry.key : []).filter(k => !sameName(k, meta.name) && !(meta.alt ?? []).some(a => sameName(a, k))).slice(0, 3)]
+        : [meta.name, ...(Array.isArray(meta.aliases) ? meta.aliases : []).slice(0, 3)];
+    const out = [];
+    for (const n of names.map(oneLine)) {
+        if (n.length >= 2 && n.length <= 60 && !done.some(d => sameName(d, n)) && !out.some(x => sameName(x, n))) out.push(n);
+    }
+    return out;
+}
+
+/** Adds the renderings of one name to an entry's keywords. Returns true when a keyword was added. */
+function addAltKeys(entry, source, renderings) {
+    const meta = entry[TAG];
+    if (!Array.isArray(entry.key)) entry.key = [];
+    if (!Array.isArray(meta.alt)) meta.alt = [];
+    if (!Array.isArray(meta.altFor)) meta.altFor = [];
+    meta.altFor.push(source);
+    let added = false;
+    for (const r of (Array.isArray(renderings) ? renderings : []).map(oneLine).slice(0, 2)) {
+        const short = mostlyForeign(r) ? r.length < 2 : r.length < 3;
+        if (!r || short || r.length > 60 || sameName(r, source) || entry.key.some(k => sameName(k, r))) continue;
+        entry.key.push(r);
+        meta.alt.push(r);
+        added = true;
+    }
+    return added;
+}
+
+const BASE_FILL_HINTS = {
+    era: 'when and where the story takes place, in one or two sentences',
+    premise: 'the one or two rules or facts that make this world distinct and that everything else follows from',
+    places: 'three to five named locations, each with a few words on what it is',
+    powers: 'three to five named groups, institutions, or forces that hold influence, each with a few words on what it wants',
+    genre: 'a few genre tags',
+    mood: 'a few words for the tone the story should keep',
+};
+
+/** Prompt that drafts the still-empty parts of a world base from a short idea. `empty` lists the keys to write. */
+function buildBasePrompt({ idea, fields, tone, empty, bans, context = null }) {
+    const labels = Object.fromEntries([...BASE_FIELDS.map(([key, label]) => [key, label]), ['genre', 'Genre'], ['mood', 'Mood']]);
+    const current = { ...fields, genre: tone?.genre, mood: tone?.mood };
+    const written = Object.keys(labels).filter(key => oneLine(current[key])).map(key => `- ${labels[key]}: ${toModel(oneLine(current[key]))}`);
+    return [
+        '## TASK',
+        'Draft the missing parts of a world setting from the user\'s idea. Write only the fields listed under FIELDS TO WRITE.',
+        '- Stay consistent with the IDEA and with everything under ALREADY WRITTEN. Never contradict or rewrite those.',
+        CONTEXT_RULE,
+        '- Be specific and playable: concrete names, institutions, and rules a narrator can use at once. No vague atmosphere, no plot, no named individual characters.',
+        `- Decide nothing about the player character (${USER_TOKEN}).`,
+        '- Write concise English, one line per field, at most about 60 words each. Keep proper names in the script the user wrote them in; when you invent a name, write it in the language of the IDEA.',
+        '- BANNED ELEMENTS set by the user. Never include anything matching these:',
+        String(bans ?? '').trim() || 'None.',
+        '',
+        '## IDEA',
+        toModel(String(idea ?? '').trim()) || '(none given; build on what is already written)',
+        '',
+        '## ALREADY WRITTEN',
+        ...(written.length ? written : ['Nothing yet.']),
+        '',
+        ...contextLines(context),
+        '## FIELDS TO WRITE',
+        ...empty.map(key => `- "${key}" (${labels[key]}): ${BASE_FILL_HINTS[key]}`),
+        '',
+        '## OUTPUT FORMAT',
+        `{${empty.map(key => `"${key}":"text"`).join(',')}}`,
+    ].join('\n');
+}
+
+/** Prompt that drafts world notes for a request typed by the user. The reply uses the same "world" shape as the analysis. */
+function buildWorldAskPrompt({ request, base, tone, lore, capacity, settings, context = null }) {
+    const words = Math.max(20, Math.round(Number(settings.loreTokens || 300) * 0.6));
+    const limit = Math.max(0, Math.min(4, capacity));
+    const t = cleanTone(tone);
+    const direction = [t.genre ? `Genre: ${t.genre}` : '', t.mood ? `Mood: ${t.mood}` : '', t.avoid ? `Steer away from: ${t.avoid}` : ''].filter(Boolean);
+    return [
+        '## TASK',
+        'The user is building the setting of a roleplay world. Write setting notes that answer the REQUEST.',
+        '- Invent freely where the world leaves room, but stay consistent with WORLD SETTING and EXISTING NOTES. Never contradict them.',
+        CONTEXT_RULE,
+        '- One topic per note. When the REQUEST is about a distinct part of something that already has a note (for example the dormitories of a school), write a NEW note for that part so it can be recalled on its own, and start its name with the parent\'s name.',
+        '- Use "is_new": false only to add a short fact that belongs inside an existing note: match that note\'s exact name and put only the new fact in "text".',
+        '- Be concrete and playable: how it works day to day, what institution or role runs it, its rules, costs, and consequences. No plot, no scenes, no named individual characters.',
+        `- Decide nothing about the player character (${USER_TOKEN}).`,
+        ...LORE_KINDS.map(k => `- kind "${k}": ${LORE_KIND_HELP[k]}`),
+        '- "name": short, in the same language and script as the REQUEST and the existing note names. "aliases": up to three other words the story would use for it, in that same script.',
+        `- "text": concise, factual English on a single line, at most about ${words} words per note.`,
+        `- New notes allowed in this reply: ${limit}. Additions to existing notes do not count toward this limit.`,
+        '- If STORY DIRECTION is given, let the details suit that register.',
+        '- BANNED ELEMENTS set by the user. Never include anything matching these:',
+        String(settings.bans ?? '').trim() || 'None.',
+        '',
+        '## WORLD SETTING',
+        toModel(String(base ?? '').trim()) || 'Not written yet.',
+        '',
+        '## STORY DIRECTION',
+        direction.length ? direction.join('\n') : 'Not set.',
+        '',
+        ...contextLines(context),
+        '## EXISTING NOTES',
+        lore.length ? lore.map(n => `### ${n.name} (${n.kind})\n${toModel(oneLine(n.text)).slice(0, 600)}`).join('\n') : 'None yet.',
+        '',
+        '## REQUEST',
+        toModel(String(request ?? '').trim()),
+        '',
+        '## OUTPUT FORMAT',
+        '{"world":[{"kind":"place","name":"short name","aliases":[],"is_new":true,"text":"what is true about it"}]}',
+    ].join('\n');
+}
+
 // ---------------------------------------------------------------------------
 // World Info access
 // ---------------------------------------------------------------------------
@@ -990,7 +1199,7 @@ async function saveWorld(name, data) {
 }
 
 function rosterEntries(data) {
-    return Object.values(data.entries).filter(e => e && e[TAG] && typeof e[TAG] === 'object' && e[TAG].type !== 'lore');
+    return Object.values(data.entries).filter(e => e && e[TAG] && typeof e[TAG] === 'object' && e[TAG].type !== 'lore' && e[TAG].type !== 'base');
 }
 
 function loreEntries(data) {
@@ -1123,6 +1332,7 @@ function excludedNames(data) {
 // ---------------------------------------------------------------------------
 
 let busy = false;
+let altBusy = false;
 let pending = null;
 let statusText = '';
 
@@ -1179,20 +1389,26 @@ async function updateInjection() {
     if (typeof ctx.setExtensionPrompt !== 'function') return;
     const s = getSettings();
     let text = '';
+    let direction = '';
     if (s.enabled && hasChat()) {
         let seatsLeft = s.maxCharacters;
+        let data = null;
         if (activeWorld()) {
             try {
-                const data = await loadWorld(activeWorld());
+                data = await loadWorld(activeWorld());
                 if (data) seatsLeft = s.maxCharacters - rosterEntries(data).length;
             } catch (err) {
                 console.debug(LOG, 'seat count skipped', err);
             }
         }
         text = buildInjection({ roles: chatRoles(), seatsLeft, settings: s });
+        direction = buildToneBlock(effectiveTone(data));
     }
     // In-chat system note, four messages up from the end.
     ctx.setExtensionPrompt(MODULE, text, 1, 4, false, 0);
+    // The story direction is its own note, so the user can move it closer to the end where it weighs more.
+    const depth = Number(s.toneDepth);
+    ctx.setExtensionPrompt(`${MODULE}_tone`, direction, 1, Number.isInteger(depth) && depth >= 0 ? depth : 4, false, 0);
 }
 
 async function countTokens(text) {
@@ -1435,6 +1651,11 @@ async function analyze(snapshot, { manual = false } = {}) {
         if (proposed) parts.push(`세계 기록 제안 ${proposed}개가 승인을 기다려요`);
         if (summary.skippedFull) parts.push(`정원 초과로 ${summary.skippedFull}명 건너뜀`);
         if (summary.capped) parts.push(`토큰 상한으로 ${summary.capped}줄 건너뜀`);
+        try {
+            await ensureAltKeys(worldName);
+        } catch (err) {
+            console.warn(LOG, 'second-language keywords skipped', err);
+        }
         const msg = parts.length ? parts.join(' · ') : '새로 기록할 내용 없음';
         setStatus(`마지막 분석: ${msg}`);
         if (manual || (s.notify && (summary.added.length || summary.lines || summary.cast.length || proposed))) toastr.info(msg, 'Auto Cast');
@@ -1558,7 +1779,7 @@ function newRoleDraft() {
     return { label: '', note: '', count: 1, typedLabel: '', typedNote: '', reviewedLabel: '', reviewedNote: '', review: false, busy: false };
 }
 
-const ui = { overlay: null, tab: 'cast', editor: null, seedShown: new Set(), seedKo: new Set(), seedBusy: new Set(), unfolded: new Set(), roleDraft: newRoleDraft() };
+const ui = { overlay: null, tab: 'cast', editor: null, seedShown: new Set(), seedKo: new Set(), seedBusy: new Set(), unfolded: new Set(), roleDraft: newRoleDraft(), wb: null, ask: '', askBusy: false, addBusy: false, loreDraft: { kind: 'place', name: '', text: '' }, koBusy: false, koTried: '', loreStale: false };
 
 const TABS = [['cast', '인물'], ['roles', '배역'], ['lore', '세계'], ['settings', '설정'], ['template', '시트 양식']];
 
@@ -1648,7 +1869,7 @@ function renderWindow() {
     ui.overlay.replaceChildren(panel);
     restoreScroll();
     if (ui.tab === 'cast') refreshRoster();
-    if (ui.tab === 'lore') refreshLore();
+    if (ui.tab === 'lore') { refreshBase(); refreshLore(); }
 }
 
 // ----- Cast tab -----
@@ -2329,7 +2550,19 @@ async function saveSheet(value, keysValue) {
     const target = fresh?.entries?.[uid];
     if (!target || !target[TAG]) throw new Error('entry is gone');
     if (ui.editor.lore) {
-        const body = String(value).replace(/\r\n/g, '\n');
+        let body = String(value).replace(/\r\n/g, '\n');
+        // Lines the user wrote in their own language go into the book in English, like everything else there.
+        const before = new Set(String(target.content ?? '').split('\n'));
+        const lines = body.split('\n');
+        const typed = lines.map((l, i) => (!/^#\s/.test(l) && !/^Kind:\s/i.test(l) && !before.has(l) && mostlyForeign(l) ? i : -1)).filter(i => i >= 0);
+        if (typed.length) {
+            const tr = {};
+            const en = await intoEnglish(typed.map(i => lines[i]), tr);
+            typed.forEach((i, n) => { lines[i] = en[n]; });
+            body = lines.join('\n');
+            target[TAG].tr = { ...viewTr(target[TAG]), ...tr };
+            target[TAG].trLang = getSettings().viewLang;
+        }
         const first = body.split('\n').find(l => /^#\s+\S/.test(l));
         const newName = first ? first.replace(/^#\s+/, '').trim() : '';
         if (newName && !sameName(newName, target[TAG].name)) {
@@ -2563,7 +2796,46 @@ function renderLoreTab(body) {
         });
         return chip;
     }));
+    const ask = el('textarea', { id: 'autocast_ask', class: 'ac-input', rows: '2', placeholder: '예: 마법학교 기숙사 제도를 짜줘' });
+    ask.value = ui.ask;
+    ask.addEventListener('input', () => { ui.ask = ask.value; });
+    const draft = ui.loreDraft;
+    const kindSelect = el('select', { class: 'ac-input' }, LORE_KINDS.map(k => el('option', { value: k, text: LORE_KIND_LABEL[k] })));
+    kindSelect.value = draft.kind;
+    kindSelect.addEventListener('change', () => { ui.loreDraft.kind = kindSelect.value; });
+    const nameInput = el('input', { class: 'ac-input', type: 'text', maxlength: 80, placeholder: '예: 왕립 마법학교' });
+    nameInput.value = draft.name;
+    nameInput.addEventListener('input', () => { ui.loreDraft.name = nameInput.value; });
+    const textInputEl = el('textarea', { class: 'ac-input', rows: '3', placeholder: '예: 수도 북쪽 언덕에 있는 귀족 전용 학교' });
+    textInputEl.value = draft.text;
+    textInputEl.addEventListener('input', () => { ui.loreDraft.text = textInputEl.value; });
+    const clearDraft = () => { nameInput.value = ''; textInputEl.value = ''; };
+    const onView = () => {
+        if (ui.wb) { ui.wb.koTried = false; reviewDraft(ui.wb); }
+        ui.koTried = '';
+        refreshBase();
+        refreshLore();
+    };
+    // A redraw that had to wait for the user to leave a form happens here.
+    body.addEventListener('focusout', () => setTimeout(() => {
+        if (ui.wb?.stale && !document.getElementById('autocast_base')?.contains(document.activeElement)) { ui.wb.stale = false; refreshBase(); }
+        if (ui.loreStale && !document.getElementById('autocast_lore')?.contains(document.activeElement)) { ui.loreStale = false; refreshLore(); }
+    }, 0));
     body.append(
+        group('보기', [
+            field('한글로 보기', toggle('showKo', onView)),
+        ]),
+        el('div', { id: 'autocast_base', onclick: (e) => { if (e.target.closest?.('.ac-group-head')) setTimeout(growDraft, 0); } }),
+        group('세부 항목 짜기', [
+            stacked('같이 짜기', ask, '세계관 기초와 이미 있는 항목에 맞춰 초안을 써 줘요. 초안은 바로 들어가지 않고 아래 "승인을 기다리는 제안"에 올라와요.'),
+            actionRow('', [button('초안 받기', (e) => askWorld(e?.currentTarget), 'is-primary')]),
+        ]),
+        foldGroup('wb-add', '항목 직접 추가', '장소나 조직 같은 항목을 직접 써서 넣어요.', [
+            field('종류', kindSelect),
+            field('이름', nameInput, '채팅에 이 이름이 나오면 항목이 들어가요.'),
+            stacked('내용', textInputEl),
+            actionRow('', [button('월드인포에 넣기', (e) => addLore(e?.currentTarget, clearDraft), 'is-primary')]),
+        ]),
         group('세계 기록', [
             field('세계도 기록하기', toggle('lore'), '작중에 나온 장소, 조직, 세계관 같은 것을 분석 모델이 제안해요. 직접 승인한 것만 월드인포에 들어가요. 항목 제목에는 [장소], [세계관]처럼 종류가 붙어요.'),
             el('div', { class: 'ac-field' }, [
@@ -2618,6 +2890,7 @@ async function refreshLore() {
             ]),
             el('div', { class: 'ac-hint', text: p.target === null ? '새 항목이에요.' : (target ? `이미 있는 "${target.name}" 항목에 덧붙여요.` : '덧붙일 항목이 사라져서 새 항목으로 들어가요.') }),
             el('div', { class: 'ac-lore-text' }, [ta]),
+            s.showKo && p.ko?.text && p.ko.src === oneLine(p.text) ? el('div', { class: 'ac-ko', text: p.ko.text }) : null,
             el('div', { class: 'ac-role-foot' }, [
                 button('버리기', () => dismissLore(worldName, p.id)),
                 button('월드인포에 넣기', () => approveLore(worldName, p.id).catch(err => { console.error(LOG, err); toastr.warning('넣지 못했어요.', 'Auto Cast'); }), 'is-primary'),
@@ -2631,10 +2904,18 @@ async function refreshLore() {
             el('div', { class: 'ac-tag', text: LORE_KIND_LABEL[n.kind] ?? n.kind }),
             el('div', { class: `ac-count${tokens[i] >= s.loreTokens ? ' is-full' : ''}`, text: `${tokens[i].toLocaleString()} / ${Number(s.loreTokens).toLocaleString()} 토큰` }),
         ]),
-        el('div', { class: 'ac-hint ac-clip', text: n.text }),
+        el('div', { class: 'ac-hint ac-clip', text: s.showKo ? n.text.split('\n').map(l => viewTr(n.entry[TAG])[oneLine(l)] ?? l).join('\n') : n.text }),
         el('div', { class: 'ac-role-foot' }, [
             el('div', {}),
             el('div', { class: 'ac-actions' }, [
+                button('이 항목 더 짜기', () => {
+                    const box = document.getElementById('autocast_ask');
+                    if (!box) return;
+                    ui.ask = `${n.name}: `;
+                    box.value = ui.ask;
+                    box.scrollIntoView({ block: 'center' });
+                    box.focus();
+                }),
                 button('수정', () => openSheetEditor(worldName, n.uid)),
                 button('삭제', () => removeLore(worldName, n.uid)),
             ]),
@@ -2655,18 +2936,20 @@ async function refreshLore() {
                 : el('div', { class: 'ac-hint ac-note', text: '승인한 제안이 여기에 쌓여요.' }),
         ]),
     );
+    if (s.showKo) ensureLoreKo(worldName).catch(err => console.warn(LOG, 'view translation skipped', err));
 }
 
-async function approveLore(worldName, id) {
+/** Writes one world note to the book: a new one, or an addition to an existing one. Returns true when it was written. */
+async function commitLore(worldName, p) {
     const s = getSettings();
-    const pending = perWorldList('lorePending', worldName);
-    const p = pending.find(x => x.id === id);
-    if (!p) return;
-    const text = oneLine(p.text);
+    let text = oneLine(p.text);
     if (!text) {
         toastr.info('내용이 비어 있어요.', 'Auto Cast');
-        return;
+        return false;
     }
+    const tr = {};
+    if (mostlyForeign(text)) [text] = await intoEnglish([text], tr);
+    else if (p.ko?.src === text && p.ko.text) tr[text] = p.ko.text;
     const data = await loadWorld(worldName);
     if (!data) throw new Error('world is gone');
     const lore = readLore(data);
@@ -2679,14 +2962,14 @@ async function approveLore(worldName, id) {
     } else {
         if (lore.length >= s.loreMax) {
             toastr.warning('항목 수 상한에 닿았어요. 상한을 올리거나 기록된 항목을 정리해 주세요.', 'Auto Cast');
-            return;
+            return false;
         }
         content = loreContent(p.name, p.kind, text);
     }
     const tokens = await countTokens(content);
     if (tokens > s.loreTokens) {
         toastr.warning(`이 내용을 넣으면 ${tokens}토큰이라 항목당 상한(${s.loreTokens})을 넘어요. 내용을 줄이거나 상한을 올려 주세요.`, 'Auto Cast');
-        return;
+        return false;
     }
     if (!target) {
         entry = await createEntry(worldName, data);
@@ -2699,10 +2982,24 @@ async function approveLore(worldName, id) {
         entry.key = parseNames([p.name, ...(p.aliases ?? [])].join('\n')).filter(k => k.length >= 2);
     }
     entry.content = content;
+    if (Object.keys(tr).length) {
+        entry[TAG].tr = { ...viewTr(entry[TAG]), ...tr };
+        entry[TAG].trLang = s.viewLang;
+    }
     await saveWorld(worldName, data);
-    pending.splice(pending.indexOf(p), 1);
+    return true;
+}
+
+async function approveLore(worldName, id) {
+    const pending = perWorldList('lorePending', worldName);
+    const p = pending.find(x => x.id === id);
+    if (!p) return;
+    if (!(await commitLore(worldName, p))) return;
+    const at = pending.indexOf(p);
+    if (at >= 0) pending.splice(at, 1);
     saveSettings();
     refreshLore();
+    ensureAltKeys(worldName).catch(err => console.warn(LOG, 'second-language keywords skipped', err));
 }
 
 function dismissLore(worldName, id) {
@@ -2746,6 +3043,573 @@ function retitleLore(data) {
 }
 
 // ----- Settings tab -----
+
+// ----- World tab: base setting, story direction, building notes together -----
+
+function baseEntry(data) {
+    return Object.values(data?.entries ?? {}).find(e => e && e[TAG] && typeof e[TAG] === 'object' && e[TAG].type === 'base') ?? null;
+}
+
+/** The direction in force: this chat's own, otherwise the default kept with the world. Nothing while the chat has it switched off. */
+function effectiveTone(data) {
+    const st = hasChat() ? getChatState() : null;
+    if (st?.toneOff) return null;
+    if (st?.tone && typeof st.tone === 'object') return st.tone;
+    return baseEntry(data)?.[TAG]?.tone ?? null;
+}
+
+/** What the bot card and the entries this extension did not write already say, clipped to keep the request small. */
+function worldContext(data) {
+    const ctx = SillyTavern.getContext();
+    const ch = !ctx.groupId && ctx.characterId !== undefined && ctx.characterId !== null ? ctx.characters?.[ctx.characterId] : null;
+    const card = [ch?.description, ch?.scenario].map(x => String(x ?? '').trim()).filter(Boolean).join('\n').slice(0, 2000);
+    const own = Object.values(data?.entries ?? {}).filter(e => e && !e[TAG] && !e.disable && String(e.content ?? '').trim());
+    own.sort((a, b) => Number(!!b.constant) - Number(!!a.constant));
+    const entries = [];
+    let room = 10000;
+    for (const e of own) {
+        const text = oneLine(e.content).slice(0, 500);
+        if (entries.length >= 40 || text.length > room) break;
+        room -= text.length;
+        entries.push({ title: oneLine(e.comment) || oneLine(e.key?.[0]) || 'Untitled', text });
+    }
+    return { card, entries };
+}
+
+/**
+ * Gives every entry this extension wrote keywords in both languages: the name as the story writes it, plus how it reads in the other one.
+ * One small request covers all names that have not been handled yet. Entries whose keywords the user edited by hand are left alone.
+ */
+async function ensureAltKeys(worldName) {
+    const s = getSettings();
+    if (!s.altKeys || !worldName || altBusy) return false;
+    altBusy = true;
+    try {
+        const pick = (data) => Object.values(data?.entries ?? {}).filter(e => e && e[TAG] && typeof e[TAG] === 'object' && e[TAG].type !== 'base' && e[TAG].name && !e[TAG].keysLocked);
+        const jobs = [];
+        for (const e of pick(await loadWorld(worldName))) {
+            for (const name of altSources(e)) if (jobs.length < 40) jobs.push({ uid: e.uid, name });
+        }
+        if (!jobs.length) return false;
+        const lang = String(s.viewLang || 'Korean').trim() || 'Korean';
+        const raw = await callModel(TRANSLATOR_SYSTEM, buildAltNamePrompt(jobs.map(j => j.name), lang), Math.min(4000, 400 + jobs.length * 60));
+        const res = extractJson(raw)?.t;
+        if (!Array.isArray(res) || res.length !== jobs.length) throw new Error('unexpected reply for alternate names');
+        const fresh = await loadWorld(worldName);
+        if (!fresh) return false;
+        const byUid = new Map(pick(fresh).map(e => [e.uid, e]));
+        let touched = false;
+        jobs.forEach((job, i) => {
+            const e = byUid.get(job.uid);
+            if (!e || !altSources(e).some(n => sameName(n, job.name))) return;
+            addAltKeys(e, job.name, res[i]);
+            touched = true;
+        });
+        if (touched) await saveWorld(worldName, fresh);
+        return touched;
+    } finally {
+        altBusy = false;
+    }
+}
+
+function worldKey(worldName) {
+    return `${worldName}\n${hasChat() ? currentChatId() : ''}`;
+}
+
+/** Reading translations kept with an entry, as long as they are in the language the user reads now. */
+function viewTr(meta) {
+    return meta && meta.trLang === getSettings().viewLang && meta.tr && typeof meta.tr === 'object' ? { ...meta.tr } : {};
+}
+
+/** English text -> what the user reads. */
+function toView(en, tr) {
+    const key = oneLine(en);
+    return getSettings().showKo && tr?.[key] ? tr[key] : key;
+}
+
+/** What the user reads or typed -> its English, when that is already known. */
+function fromView(text, tr) {
+    const v = oneLine(text);
+    if (!v || !tr) return v;
+    return Object.keys(tr).find(en => tr[en] === v) ?? v;
+}
+
+function pruneTr(tr, keep) {
+    const out = {};
+    for (const key of keep.map(oneLine)) if (key && tr[key]) out[key] = tr[key];
+    return out;
+}
+
+/** Makes every text English, translating the ones typed in another language, and remembers the originals in tr. */
+async function intoEnglish(texts, tr) {
+    const out = texts.map(t => fromView(t, tr));
+    const idx = out.map((t, i) => (mostlyForeign(t) ? i : -1)).filter(i => i >= 0);
+    if (idx.length) {
+        const res = await translateBatch(idx.map(i => out[i]), { toEnglish: true });
+        idx.forEach((i, n) => {
+            const en = oneLine(res[n]);
+            if (!en) throw new Error('영어로 옮기지 못했어요. 다시 시도해 주세요.');
+            if (tr) tr[en] = out[i];
+            out[i] = en;
+        });
+    }
+    return out;
+}
+
+/** Adds reading translations for English texts that have none yet. Returns true when tr grew. */
+async function intoView(texts, tr) {
+    const missing = [...new Set(texts.map(oneLine).filter(t => t && !tr[t] && !mostlyForeign(t)))];
+    if (!missing.length) return false;
+    const res = await translateBatch(missing, { toEnglish: false });
+    let grew = false;
+    missing.forEach((t, i) => { if (res[i]) { tr[t] = res[i]; grew = true; } });
+    return grew;
+}
+
+/** The form state of the world base and the story direction. Unsaved typing survives a reload of the saved data. */
+async function loadWorldDraft(worldName) {
+    const key = worldKey(worldName);
+    const prev = ui.wb?.key === key ? ui.wb : null;
+    if (prev?.busy) return prev;
+    let data = null;
+    try {
+        data = await loadWorld(worldName);
+    } catch (err) {
+        console.warn(LOG, err);
+    }
+    const entry = data ? baseEntry(data) : null;
+    const meta = entry?.[TAG] ?? null;
+    const st = hasChat() ? getChatState() : null;
+    const tr = viewTr(meta);
+    if (st) Object.assign(tr, viewTr({ tr: st.toneTr, trLang: st.toneTrLang }));
+    if (prev) Object.assign(tr, prev.tr);
+    const own = !!(st?.tone && typeof st.tone === 'object');
+    const saved = parseBase(entry?.content);
+    const tone = cleanTone(own ? st.tone : meta?.tone);
+    const wb = {
+        key, worldName, tr, own, ok: !!data, hasEntry: !!entry,
+        fields: prev?.dirtyBase ? prev.fields : Object.fromEntries(BASE_FIELDS.map(([k]) => [k, toView(saved[k] ?? '', tr)])),
+        tone: prev?.dirtyTone ? prev.tone : Object.fromEntries(TONE_FIELDS.map(([k]) => [k, toView(tone[k], tr)])),
+        dirtyBase: !!prev?.dirtyBase, dirtyTone: !!prev?.dirtyTone,
+        idea: prev?.idea ?? '',
+        tokens: entry ? await countTokens(entry.content) : 0,
+        busy: '', koTried: !!prev?.koTried, stale: false,
+    };
+    ui.wb = wb;
+    return wb;
+}
+
+/** Shows every draft value in the language the user reads now, where a translation is known. */
+function reviewDraft(wb) {
+    for (const [k] of BASE_FIELDS) wb.fields[k] = toView(fromView(wb.fields[k], wb.tr), wb.tr);
+    for (const [k] of TONE_FIELDS) wb.tone[k] = toView(fromView(wb.tone[k], wb.tr), wb.tr);
+}
+
+/** Fetches reading translations for the draft and keeps them with the saved data. Returns true when the view changed. */
+async function ensureDraftKo(wb) {
+    const texts = [...BASE_FIELDS.map(([k]) => fromView(wb.fields[k], wb.tr)), ...TONE_FIELDS.map(([k]) => fromView(wb.tone[k], wb.tr))];
+    if (!(await intoView(texts, wb.tr))) return false;
+    reviewDraft(wb);
+    const s = getSettings();
+    if (hasChat() && worldKey(wb.worldName) === wb.key && wb.own && !wb.dirtyTone) {
+        const st = getChatState();
+        st.toneTr = pruneTr(wb.tr, TONE_FIELDS.map(([k]) => st.tone?.[k]));
+        st.toneTrLang = s.viewLang;
+        saveChatState();
+    }
+    const data = await loadWorld(wb.worldName);
+    const entry = data ? baseEntry(data) : null;
+    if (entry) {
+        const saved = parseBase(entry.content);
+        const keep = [...BASE_FIELDS.map(([k]) => saved[k]), ...TONE_FIELDS.map(([k]) => entry[TAG].tone?.[k])];
+        const next = pruneTr({ ...viewTr(entry[TAG]), ...wb.tr }, keep);
+        if (JSON.stringify(next) !== JSON.stringify(viewTr(entry[TAG]))) {
+            entry[TAG].tr = next;
+            entry[TAG].trLang = s.viewLang;
+            await saveWorld(wb.worldName, data);
+        }
+    }
+    return true;
+}
+
+async function newBaseEntry(worldName, data) {
+    const entry = await createEntry(worldName, data);
+    if (!entry) throw new Error('entry not created');
+    entry[TAG] = { v: 1, type: 'base', name: 'World setting', title: BASE_TITLE };
+    entry.comment = BASE_TITLE;
+    entry.addMemo = true;
+    placeNewEntry(entry);
+    entry.constant = true;
+    entry.key = [];
+    entry.content = '';
+    entry.disable = true;
+    return entry;
+}
+
+/** Shows a failure to the user: our own messages as written, anything else as the given fallback. */
+function sayError(err, fallback) {
+    const own = typeof err?.message === 'string' && /[\uAC00-\uD7A3]/.test(err.message);
+    toastr.warning(own ? err.message : fallback, 'Auto Cast');
+}
+
+/** Runs one action on the draft with its buttons locked, and reports a failure to the user. */
+async function withDraft(tag, fn) {
+    const wb = ui.wb;
+    if (!wb || wb.busy) return;
+    wb.busy = tag;
+    refreshBase();
+    try {
+        await fn(wb);
+    } catch (err) {
+        console.error(LOG, err);
+        sayError(err, '하지 못했어요. 다시 시도해 주세요.');
+    } finally {
+        wb.busy = '';
+        refreshBase();
+    }
+}
+
+function fillBase() {
+    return withDraft('fill', async (wb) => {
+        const current = { ...wb.fields, genre: wb.tone.genre, mood: wb.tone.mood };
+        const empty = [...BASE_FIELDS.map(([k]) => k), 'genre', 'mood'].filter(k => !oneLine(current[k]));
+        if (!empty.length) {
+            toastr.info('빈칸이 없어요. 새로 받고 싶은 칸을 비운 다음 다시 눌러 주세요.', 'Auto Cast');
+            return;
+        }
+        if (!oneLine(wb.idea) && empty.length === BASE_FIELDS.length + 2) {
+            toastr.info('아이디어를 한두 줄 적어 주세요.', 'Auto Cast');
+            return;
+        }
+        const raw = await callModel(WORLD_SYSTEM, buildBasePrompt({ idea: wb.idea, fields: wb.fields, tone: wb.tone, empty, bans: getSettings().bans, context: worldContext(await loadWorld(wb.worldName)) }));
+        let result;
+        try {
+            result = extractJson(raw);
+        } catch (err) {
+            console.warn(LOG, 'unparseable reply:', raw);
+            throw new Error('초안을 읽지 못했어요. (모델이 JSON이 아닌 답을 보냄)');
+        }
+        const written = [];
+        for (const k of empty) {
+            const v = oneLine(fromModel(result?.[k]));
+            if (!v || v.length > 700 || EMPTY_VALUE_RE.test(v)) continue;
+            if (k === 'genre' || k === 'mood') { wb.tone[k] = v; wb.dirtyTone = true; } else { wb.fields[k] = v; wb.dirtyBase = true; }
+            written.push(v);
+        }
+        if (!written.length) throw new Error('채울 내용을 받지 못했어요. 아이디어를 조금 더 적어 보세요.');
+        if (getSettings().showKo) {
+            try {
+                if (await intoView(written, wb.tr)) reviewDraft(wb);
+            } catch (err) {
+                console.warn(LOG, 'view translation skipped', err);
+            }
+        }
+        toastr.success('빈칸을 채웠어요. 읽어 보고 고친 다음 저장해 주세요.', 'Auto Cast');
+    });
+}
+
+function saveBase() {
+    return withDraft('base', async (wb) => {
+        const s = getSettings();
+        const en = await intoEnglish(BASE_FIELDS.map(([k]) => wb.fields[k]), wb.tr);
+        const content = baseContent(Object.fromEntries(BASE_FIELDS.map(([k], i) => [k, en[i]])));
+        const tokens = await countTokens(content);
+        if (tokens > s.baseTokens) throw new Error(`세계관 기초가 ${tokens}토큰이라 상한(${s.baseTokens})을 넘어요. 내용을 줄이거나 상한을 올려 주세요.`);
+        const data = await loadWorld(wb.worldName);
+        if (!data) throw new Error('월드인포를 불러오지 못했어요.');
+        let entry = baseEntry(data);
+        if (!entry && !content) {
+            toastr.info('적은 내용이 없어요.', 'Auto Cast');
+            return;
+        }
+        if (!entry) entry = await newBaseEntry(wb.worldName, data);
+        const wasEmpty = !String(entry.content ?? '').trim();
+        entry.content = content;
+        if (!content) entry.disable = true; else if (wasEmpty) entry.disable = false;
+        entry[TAG].tr = pruneTr({ ...viewTr(entry[TAG]), ...wb.tr }, [...en, ...TONE_FIELDS.map(([k]) => entry[TAG].tone?.[k])]);
+        entry[TAG].trLang = s.viewLang;
+        await saveWorld(wb.worldName, data);
+        wb.dirtyBase = false;
+        toastr.success('세계관 기초를 저장했어요.', 'Auto Cast');
+    });
+}
+
+/** Saves the story direction: for this chat, and as the world's default when asked or when no chat is open. */
+function saveTone(alsoDefault) {
+    return withDraft('tone', async (wb) => {
+        const s = getSettings();
+        const en = await intoEnglish(TONE_FIELDS.map(([k]) => wb.tone[k]), wb.tr);
+        const tone = Object.fromEntries(TONE_FIELDS.map(([k], i) => [k, en[i]]));
+        if (worldKey(wb.worldName) !== wb.key) throw new Error('그 사이에 채팅이 바뀌었어요. 다시 저장해 주세요.');
+        const inChat = hasChat();
+        if (inChat) {
+            const st = getChatState();
+            st.tone = tone;
+            st.toneTr = pruneTr(wb.tr, en);
+            st.toneTrLang = s.viewLang;
+            saveChatState();
+        }
+        if (!inChat || alsoDefault) {
+            const data = await loadWorld(wb.worldName);
+            if (!data) throw new Error('월드인포를 불러오지 못했어요.');
+            let entry = baseEntry(data);
+            if (!entry) entry = await newBaseEntry(wb.worldName, data);
+            entry[TAG].tone = tone;
+            entry[TAG].tr = { ...viewTr(entry[TAG]), ...pruneTr(wb.tr, en) };
+            entry[TAG].trLang = s.viewLang;
+            await saveWorld(wb.worldName, data);
+        }
+        wb.dirtyTone = false;
+        toastr.success(inChat ? (alsoDefault ? '이 채팅과 세계관 기본값에 저장했어요.' : '이 채팅의 전개 방향을 저장했어요.') : '세계관 기본값으로 저장했어요.', 'Auto Cast');
+    });
+}
+
+/** Drops this chat's own direction so the world's default applies again. */
+function resetTone() {
+    return withDraft('tone', async (wb) => {
+        if (!hasChat() || worldKey(wb.worldName) !== wb.key) return;
+        const st = getChatState();
+        delete st.tone;
+        delete st.toneTr;
+        delete st.toneTrLang;
+        saveChatState();
+        wb.dirtyTone = false;
+        toastr.success('세계관 기본값으로 되돌렸어요.', 'Auto Cast');
+    });
+}
+
+function draftInput(store, key, flag, { placeholder = '' } = {}) {
+    const ta = el('textarea', { class: 'ac-input is-auto', rows: '1', placeholder });
+    ta.value = store[key] ?? '';
+    ta.addEventListener('input', () => {
+        store[key] = ta.value;
+        if (flag && ui.wb) ui.wb[flag] = true;
+        autoGrow(ta);
+    });
+    return ta;
+}
+
+function actionRow(hint, buttons) {
+    return el('div', { class: 'ac-field' }, [el('div', { class: 'ac-role-foot' }, [
+        el('div', { class: 'ac-hint', text: hint }),
+        el('div', { class: 'ac-actions is-wrap' }, buttons),
+    ])]);
+}
+
+function renderWorldDraft(wb) {
+    const s = getSettings();
+    const inChat = hasChat();
+    const busyBtn = (tag, label, busyLabel, onclick, variant = '') => button(tag && wb.busy === tag ? busyLabel : label, wb.busy ? () => {} : onclick, `${variant}${tag && wb.busy === tag ? ' is-busy' : ''}`.trim());
+    return [
+        foldGroup('wb-base', '세계관 기초', '채팅에 항상 들어가는 핵심 설정이에요. 짧을수록 좋아요.', [
+            stacked('아이디어', draftInput(wb, 'idea', '', { placeholder: '예: 귀족만 마법을 쓰는 왕국의 마법학교' }), '한두 줄만 적고 "빈칸 채우기"를 누르면 아래 빈칸을 채워 줘요. 이미 쓴 칸은 건드리지 않아요.'),
+            actionRow('', [busyBtn('fill', '빈칸 채우기', '채우는 중…', fillBase)]),
+            ...BASE_FIELDS.map(([k, , label, placeholder]) => stacked(label, draftInput(wb.fields, k, 'dirtyBase', { placeholder }))),
+            field('토큰 상한', numberInput('baseTokens', 100, 3000, 50, refreshBase)),
+            actionRow(wb.hasEntry ? `저장된 내용 ${wb.tokens.toLocaleString()} / ${Number(s.baseTokens).toLocaleString()} 토큰` : '아직 저장한 적이 없어요.', [
+                busyBtn('base', '저장', '저장하는 중…', saveBase, 'is-primary'),
+            ]),
+        ]),
+        foldGroup('wb-tone', '전개 방향', inChat ? '이 채팅을 어떤 맛으로 굴릴지 가볍게 일러둬요.' : '채팅을 열지 않아서 세계관 기본값을 고치는 중이에요.', [
+            inChat ? field('이 채팅에 넣기', switchEl(!getChatState().toneOff, (value) => {
+                getChatState().toneOff = !value;
+                saveChatState();
+            }), '끄면 적어 둔 내용은 그대로 두고, 이 채팅에는 넣지 않아요.') : null,
+            ...TONE_FIELDS.map(([k, label, placeholder]) => stacked(label, draftInput(wb.tone, k, 'dirtyTone', { placeholder }))),
+            field('넣는 깊이', numberInput('toneDepth', 0, 20, 1), '채팅 끝에서 몇 번째 메시지 위에 넣을지예요. 숫자가 작을수록 끝에 가까워서 더 강하게 먹혀요. 모든 채팅에 똑같이 적용돼요.'),
+            actionRow(
+                !inChat ? '새 채팅은 이 기본값으로 시작해요.'
+                    : wb.own ? '이 채팅에만 적용되는 방향이에요.'
+                        : '지금은 세계관 기본값을 쓰고 있어요. 저장하면 이 채팅에만 적용돼요.',
+                [
+                    inChat && wb.own ? busyBtn('', '기본값으로 되돌리기', '', resetTone) : null,
+                    inChat ? busyBtn('', '기본값으로도 저장', '', () => saveTone(true)) : null,
+                    busyBtn('tone', '저장', '저장하는 중…', () => saveTone(false), 'is-primary'),
+                ],
+            ),
+        ]),
+    ];
+}
+
+/** Fits the draft's text boxes to their content. Boxes inside a closed group have no size yet, so this also runs when one opens. */
+function growDraft() {
+    document.getElementById('autocast_base')?.querySelectorAll('textarea.is-auto').forEach(autoGrow);
+}
+
+let baseToken = 0;
+
+async function refreshBase() {
+    const box = document.getElementById('autocast_base');
+    if (!ui.overlay || !box) return;
+    const token = ++baseToken;
+    const worldName = activeWorld();
+    if (!worldName) {
+        box.replaceChildren();
+        return;
+    }
+    const wb = await loadWorldDraft(worldName);
+    if (token !== baseToken || !box.isConnected) return;
+    if (!wb.ok) {
+        box.replaceChildren();
+        return;
+    }
+    box.replaceChildren(...renderWorldDraft(wb));
+    growDraft();
+    if (getSettings().showKo && !wb.busy && !wb.koTried) {
+        wb.koTried = true;
+        ensureDraftKo(wb)
+            .then((changed) => {
+                if (!changed || ui.wb !== wb) return;
+                // Redrawing takes the keyboard away, so wait until the user has left the form.
+                if (box.contains(document.activeElement)) wb.stale = true; else refreshBase();
+            })
+            .catch(err => console.warn(LOG, 'view translation skipped', err));
+    }
+}
+
+/** Asks the model for world notes that answer what the user typed. The drafts land in the approval list. */
+async function askWorld(btn) {
+    const worldName = activeWorld();
+    const request = String(ui.ask ?? '').trim();
+    if (ui.askBusy) return;
+    if (!worldName) {
+        toastr.info('연결된 월드인포가 없어요.', 'Auto Cast');
+        return;
+    }
+    if (!request) {
+        toastr.info('무엇을 짤지 적어 주세요.', 'Auto Cast');
+        return;
+    }
+    ui.askBusy = true;
+    if (btn) { btn.textContent = '초안 쓰는 중…'; btn.classList.add('is-busy'); }
+    try {
+        const s = getSettings();
+        const data = await loadWorld(worldName);
+        if (!data) throw new Error('월드인포를 불러오지 못했어요.');
+        const lore = readLore(data);
+        const pendingList = perWorldList('lorePending', worldName);
+        const capacity = loreCapacity(worldName, lore.length);
+        const roster = readRoster(data, parseTemplate(s.template));
+        const prompt = buildWorldAskPrompt({ request, base: baseEntry(data)?.content ?? '', tone: effectiveTone(data), lore, capacity, settings: s, context: worldContext(data) });
+        const raw = await callModel(WORLD_SYSTEM, prompt);
+        let result;
+        try {
+            result = extractJson(raw);
+        } catch (err) {
+            console.warn(LOG, 'unparseable reply:', raw);
+            throw new Error('초안을 읽지 못했어요. (모델이 JSON이 아닌 답을 보냄)');
+        }
+        const everyKind = { ...s, loreKinds: Object.fromEntries(LORE_KINDS.map(k => [k, true])) };
+        const taken = [...roster.map(r => r.name), ...roster.flatMap(r => r.aliases)];
+        const fresh = collectLore(result, { settings: everyKind, lore, pending: pendingList, dismissed: [], taken, capacity });
+        for (const p of fresh) pendingList.push({ id: `w${Date.now().toString(36)}${Math.floor(Math.random() * 46656).toString(36)}`, ...p });
+        if (fresh.length) {
+            saveSettings();
+            ui.ask = '';
+            const ta = document.getElementById('autocast_ask');
+            if (ta) ta.value = '';
+            toastr.success(`초안 ${fresh.length}개가 아래 "승인을 기다리는 제안"에 올라왔어요.`, 'Auto Cast');
+        } else {
+            toastr.info(capacity <= 0 ? '항목 수 상한에 닿아서 새 항목을 만들 수 없어요. 상한을 올리거나 항목을 정리해 주세요.' : '쓸 만한 초안이 없었어요. 조금 더 구체적으로 적어 보세요.', 'Auto Cast');
+        }
+    } catch (err) {
+        console.error(LOG, err);
+        sayError(err, '초안을 받지 못했어요. 다시 시도해 주세요.');
+    } finally {
+        ui.askBusy = false;
+        if (btn?.isConnected) { btn.textContent = '초안 받기'; btn.classList.remove('is-busy'); }
+        refreshLore();
+    }
+}
+
+/** Adds a note the user wrote by hand. */
+async function addLore(btn, clear) {
+    const worldName = activeWorld();
+    const d = ui.loreDraft;
+    const name = oneLine(d.name);
+    if (ui.addBusy) return;
+    if (!worldName) {
+        toastr.info('연결된 월드인포가 없어요.', 'Auto Cast');
+        return;
+    }
+    if (name.length < 2 || name.length > 80) {
+        toastr.info('이름을 2자에서 80자 사이로 적어 주세요.', 'Auto Cast');
+        return;
+    }
+    ui.addBusy = true;
+    if (btn) { btn.textContent = '넣는 중…'; btn.classList.add('is-busy'); }
+    try {
+        const data = await loadWorld(worldName);
+        if (data && readLore(data).some(n => sameName(n.name, name))) {
+            toastr.info('같은 이름의 항목이 이미 있어요. 그 항목을 수정하거나 "같이 짜기"로 덧붙여 주세요.', 'Auto Cast');
+            return;
+        }
+        if (await commitLore(worldName, { kind: d.kind, name, aliases: [], text: d.text, target: null })) {
+            ui.loreDraft = { kind: d.kind, name: '', text: '' };
+            clear?.();
+            refreshLore();
+            ensureAltKeys(worldName).catch(err => console.warn(LOG, 'second-language keywords skipped', err));
+        }
+    } catch (err) {
+        console.error(LOG, err);
+        sayError(err, '넣지 못했어요.');
+    } finally {
+        ui.addBusy = false;
+        if (btn?.isConnected) { btn.textContent = '월드인포에 넣기'; btn.classList.remove('is-busy'); }
+    }
+}
+
+/** Fetches reading translations for the notes and proposals on screen, once per set of texts. */
+async function ensureLoreKo(worldName) {
+    const s = getSettings();
+    if (ui.koBusy || !s.showKo) return;
+    ui.koBusy = true;
+    let changed = false;
+    try {
+        const data = await loadWorld(worldName);
+        if (!data) return;
+        const pendingList = perWorldList('lorePending', worldName);
+        const jobs = [];
+        for (const n of readLore(data)) {
+            const tr = viewTr(n.entry[TAG]);
+            for (const line of n.text.split('\n').map(oneLine)) {
+                if (line && !tr[line] && !mostlyForeign(line)) jobs.push({ text: line, uid: n.uid });
+            }
+        }
+        for (const p of pendingList) {
+            const text = oneLine(p.text);
+            if (text && !mostlyForeign(text) && p.ko?.src !== text) jobs.push({ text, pid: p.id });
+        }
+        const sig = jobs.map(j => j.text).join('\n');
+        if (!jobs.length || sig === ui.koTried) return;
+        ui.koTried = sig;
+        const res = await translateBatch(jobs.map(j => j.text), { toEnglish: false });
+        const fresh = await loadWorld(worldName);
+        let worldChanged = false;
+        jobs.forEach((job, i) => {
+            const ko = res[i];
+            if (!ko) return;
+            if (job.uid !== undefined) {
+                const e = fresh?.entries?.[job.uid];
+                if (e?.[TAG]?.type !== 'lore') return;
+                e[TAG].tr = { ...viewTr(e[TAG]), [job.text]: ko };
+                e[TAG].trLang = s.viewLang;
+                worldChanged = true;
+            } else {
+                const p = pendingList.find(x => x.id === job.pid);
+                if (p && oneLine(p.text) === job.text) { p.ko = { src: job.text, text: ko }; changed = true; }
+            }
+        });
+        if (worldChanged) await saveWorld(worldName, fresh);
+        if (changed) saveSettings();
+        changed = changed || worldChanged;
+    } finally {
+        ui.koBusy = false;
+    }
+    if (!changed) return;
+    const box = document.getElementById('autocast_lore');
+    if (box?.contains(document.activeElement)) ui.loreStale = true; else refreshLore();
+}
 
 function field(label, control, hint) {
     const isSwitch = control.classList?.contains('ac-switch');
@@ -2902,6 +3766,7 @@ function renderSettingsTab(body) {
             positionField,
             depthField,
             field('순서', numberInput('entryOrder', 0, 9999), '같은 위치에 들어가는 항목끼리의 순서예요. 실리태번 기본값은 100이에요.'),
+            field('키워드를 두 언어로 넣기', toggle('altKeys'), '이름이 한글이면 영어 표기를, 영어면 한글 표기를 키워드에 함께 넣어요. 어느 언어로 채팅해도 항목이 불려 와요. 키워드를 직접 고친 항목은 건드리지 않아요.'),
             el('div', { class: 'ac-field' }, [el('div', { class: 'ac-hint', text: '넣는 위치와 순서는 앞으로 새로 만들어지는 항목에만 적용돼요. 이미 만들어진 항목과 월드인포 편집기에서 직접 고친 값은 건드리지 않아요.' })]),
         ]),
         foldGroup('set-seeds', '숨은 설정', '일부 인물에게 비밀 설정을 심어 두기', [
@@ -2988,7 +3853,7 @@ function init() {
         scheduleInjection();
     });
     eventSource.on(event_types.WORLDINFO_UPDATED, (name) => {
-        if (!busy && name === activeWorld()) { refreshRoster(); refreshLore(); scheduleInjection(); }
+        if (!busy && name === activeWorld()) { refreshRoster(); refreshBase(); refreshLore(); scheduleInjection(); }
     });
     console.log(LOG, 'loaded');
 }
@@ -2997,6 +3862,7 @@ export const __test = {
     DEFAULT_TEMPLATE, parseTemplate, parseSheet, renderSheet, applyUpdate, progressOf, emptyFieldsOf,
     extractJson, buildKeys, buildPrompt, applyResult, emptySheet, setNameField,
     buildInjection, parseNames, openCount, syncEntry, splitSeeds, buildLoreLines, collectLore, loreContent, loreBody, hasForeign, buildTranslatePrompt, DEFAULT_NAME_GUIDE, DEFAULT_CHAR_GUIDE,
+    baseContent, parseBase, buildToneBlock, mostlyForeign, buildBasePrompt, buildWorldAskPrompt, rosterEntries, buildAltNamePrompt, altSources, addAltKeys,
 };
 
 if (typeof document !== 'undefined' && globalThis.SillyTavern?.getContext) {

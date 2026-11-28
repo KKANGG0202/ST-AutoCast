@@ -366,6 +366,21 @@
     gap: 6px;
 }
 
+/* The world base and direction are drawn into their own box, so the spacing between groups is set here. */
+#autocast_overlay #autocast_base:not(:empty) {
+    margin-top: 10px;
+}
+
+#autocast_overlay #autocast_base:not(:empty) + .ac-group {
+    margin-top: 20px;
+}
+
+#autocast_overlay .ac-actions.is-wrap {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    margin-left: auto;
+}
+
 #autocast_overlay#autocast_overlay .ac-actions .ac-btn {
     min-height: 36px;
     padding: 6px 12px !important;
@@ -800,6 +815,10 @@
 
 #autocast_overlay .ac-lore-text {
     margin-top: 8px;
+}
+
+#autocast_overlay .ac-lore-text + .ac-ko {
+    margin-top: 6px;
 }
 
 #autocast_overlay .ac-clip {
