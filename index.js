@@ -25,6 +25,8 @@ function loreTitle(kind, name) {
     return `[${LORE_KIND_LABEL[kind] ?? LORE_KIND_LABEL.place}] ${name}`;
 }
 const LORE_PENDING_MAX = 30;
+/** The two lines of a world note that are not its text: the name and the kind. */
+const LORE_HEAD_RE = /^(#\s|Kind:\s)/i;
 
 /** World base, the always-on core of a setting: [key, label written to World Info, label on screen, example] */
 const BASE_FIELDS = [
@@ -2572,6 +2574,12 @@ async function openRawEditor(worldName, uid) {
     const isLore = entry[TAG].type === 'lore';
     const parts = (!isLore && getSettings().seedSpoiler) ? splitSeeds(entry.content ?? '') : { body: entry.content ?? '', block: '' };
     ui.editor = { mode: 'raw', worldName, uid, lore: isLore, title: isLore ? `${entry[TAG].name} 수정` : `${entry[TAG].name} 시트 수정`, value: parts.body, hidden: parts.block, keys: (Array.isArray(entry.key) ? entry.key : []).join(', ') };
+    if (isLore && getSettings().showKo) {
+        // With the reading language on, a note opens in that language. Lines left as they are go back to their English on saving.
+        const tr = viewTr(entry[TAG]);
+        ui.editor.tr = tr;
+        ui.editor.value = String(ui.editor.value).split('\n').map(l => (LORE_HEAD_RE.test(l) ? l : (tr[oneLine(l)] ?? l))).join('\n');
+    }
     renderWindow();
 }
 
@@ -2586,7 +2594,7 @@ function renderEditor() {
         el('div', { class: 'ac-head' }, [
             el('div', { class: 'ac-head-text' }, [
                 el('div', { class: 'ac-title', text: ed.title }),
-                el('div', { class: 'ac-sub', text: ed.lore ? '첫 줄 "# 이름"을 바꾸면 이름도 바뀌어요.' : '"## 섹션" 아래에 "- 항목: 내용"으로 써 주세요. 첫 줄 "# 이름"을 바꾸면 이름도 바뀌어요.' }),
+                el('div', { class: 'ac-sub', text: ed.lore ? (ed.tr ? '한글로 고치거나 새로 쓴 줄은 저장할 때 영어로 옮겨 넣어요. 첫 줄 "# 이름"을 바꾸면 이름도 바뀌어요.' : '첫 줄 "# 이름"을 바꾸면 이름도 바뀌어요.') : '"## 섹션" 아래에 "- 항목: 내용"으로 써 주세요. 첫 줄 "# 이름"을 바꾸면 이름도 바뀌어요.' }),
             ]),
         ]),
         el('div', { class: 'ac-body is-editor' }, [
@@ -2611,7 +2619,15 @@ async function saveSheet(value, keysValue) {
         // Lines the user wrote in their own language go into the book in English, like everything else there.
         const before = new Set(String(target.content ?? '').split('\n'));
         const lines = body.split('\n');
-        const typed = lines.map((l, i) => (!/^#\s/.test(l) && !/^Kind:\s/i.test(l) && !before.has(l) && mostlyForeign(l) ? i : -1)).filter(i => i >= 0);
+        const shown = ui.editor.tr;
+        if (shown) {
+            lines.forEach((l, i) => {
+                const en = LORE_HEAD_RE.test(l) ? undefined : Object.keys(shown).find(k => shown[k] === oneLine(l));
+                if (en) lines[i] = en;
+            });
+            body = lines.join('\n');
+        }
+        const typed = lines.map((l, i) => (!LORE_HEAD_RE.test(l) && !before.has(l) && mostlyForeign(l) ? i : -1)).filter(i => i >= 0);
         if (typed.length) {
             const tr = {};
             const en = await intoEnglish(typed.map(i => lines[i]), tr);
@@ -2961,7 +2977,11 @@ async function refreshLore() {
             el('div', { class: 'ac-tag', text: LORE_KIND_LABEL[n.kind] ?? n.kind }),
             el('div', { class: `ac-count${tokens[i] >= s.loreTokens ? ' is-full' : ''}`, text: `${tokens[i].toLocaleString()} / ${Number(s.loreTokens).toLocaleString()} 토큰` }),
         ]),
-        el('div', { class: 'ac-hint ac-clip', text: s.showKo ? n.text.split('\n').map(l => viewTr(n.entry[TAG])[oneLine(l)] ?? l).join('\n') : n.text }),
+        el('div', {
+            class: 'ac-hint ac-clip ac-more', role: 'button', tabindex: '0', title: '눌러서 전체 보기',
+            text: s.showKo ? n.text.split('\n').map(l => viewTr(n.entry[TAG])[oneLine(l)] ?? l).join('\n') : n.text,
+            onclick: (e) => e.currentTarget.classList.toggle('ac-clip'),
+        }),
         el('div', { class: 'ac-role-foot' }, [
             el('div', {}),
             el('div', { class: 'ac-actions' }, [

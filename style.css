@@ -817,6 +817,15 @@
     margin-top: 8px;
 }
 
+/* A clipped text that opens in full when tapped. */
+#autocast_overlay .ac-more {
+    cursor: pointer;
+}
+
+#autocast_overlay .ac-more:not(.ac-clip) {
+    white-space: pre-line !important;
+}
+
 #autocast_overlay .ac-lore-text + .ac-ko {
     margin-top: 6px;
 }
