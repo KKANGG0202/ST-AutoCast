@@ -2264,11 +2264,23 @@ async function ensureTranslations() {
     const result = await translateBatch([...uniqueLabels, ...values], { toEnglish: false });
     if (ui.editor !== ed) return;
     uniqueLabels.forEach((l, i) => { if (result[i]) s.labelTr[l] = result[i]; });
-    values.forEach((v, i) => { const t = result[uniqueLabels.length + i]; if (t) ed.tr[v] = t; });
+    const fetched = {};
+    values.forEach((v, i) => { const t = result[uniqueLabels.length + i]; if (t) { ed.tr[v] = t; fetched[v] = t; } });
     if (uniqueLabels.length) saveSettings();
     ed.busy = '';
     ed.dirtyTr = true;
     renderWindow();
+    // Keep what was just translated with the entry, so reading the sheet again costs nothing even when it is closed without saving.
+    if (Object.keys(fetched).length) keepSheetTr(ed.worldName, ed.uid, fetched).catch(err => console.warn(LOG, 'translations not kept', err));
+}
+
+async function keepSheetTr(worldName, uid, fetched) {
+    const data = await loadWorld(worldName);
+    const target = data?.entries?.[uid];
+    if (!target || !target[TAG]) return;
+    target[TAG].tr = { ...viewTr(target[TAG]), ...fetched };
+    target[TAG].trLang = getSettings().viewLang;
+    await saveWorld(worldName, data);
 }
 
 function autoGrow(ta) {
