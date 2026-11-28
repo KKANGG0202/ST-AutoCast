@@ -66,22 +66,22 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 - First impression: what a stranger notices first
 
 ## PERSONALITY
-- In one sentence
-- Temperament: comma-separated adjectives
+- Core personality: who they are at heart, in one or two sentences
+- Traits: comma-separated adjectives
 - With strangers: how they behave around people they do not know
 - With people they trust
 - Values: what they stand by or refuse to do
-- Enjoys
-- Cannot stand
-- Afraid of
-- Flaws and blind spots
+- Likes
+- Dislikes
+- Fears
+- Strengths
+- Weaknesses: flaws and blind spots
 - Under pressure: how they act when stressed, cornered, or angry
 
 ## DRIVE
-- Current goal: the larger aim that drives them, which may be a life goal; not an errand or plan that ends with the current scene or day
-- Wants in the long run
-- Reason behind it
-- What stands in the way
+- Goal: the larger aim that drives them, which may be a life goal; not an errand or plan that ends with the current scene or day
+- Motivation: why they want it
+- Obstacles: what stands in the way
 
 ## BACKGROUND
 - Where they come from
@@ -142,7 +142,32 @@ const DEFAULT_TEMPLATE = `## IDENTITY
 /** Built-in section titles of earlier versions and the titles that replaced them. */
 const LEGACY_SECTION_TITLES = { 'history': 'BACKGROUND', 'people': 'RELATIONSHIPS', 'odds and ends': 'TRIVIA' };
 /** Built-in field labels of earlier versions and the labels that replaced them. */
-const LEGACY_FIELD_LABELS = { 'wants right now': 'Current goal' };
+const LEGACY_FIELD_LABELS = {
+    'wants right now': 'Goal',
+    'current goal': 'Goal',
+    'reason behind it': 'Motivation',
+    'what stands in the way': 'Obstacles',
+    'in one sentence': 'Core personality',
+    'temperament': 'Traits',
+    'enjoys': 'Likes',
+    'cannot stand': 'Dislikes',
+    'afraid of': 'Fears',
+    'flaws and blind spots': 'Weaknesses',
+};
+/** Built-in personality and drive lines that went back to plain names: [earlier line, current line or lines]. */
+const TEMPLATE_LABEL_UPGRADES = [
+    ['- In one sentence', '- Core personality: who they are at heart, in one or two sentences'],
+    ['- Temperament: comma-separated adjectives', '- Traits: comma-separated adjectives'],
+    ['- Enjoys', '- Likes'],
+    ['- Cannot stand', '- Dislikes'],
+    ['- Afraid of', '- Fears'],
+    ['- Flaws and blind spots', '- Strengths\n- Weaknesses: flaws and blind spots'],
+    ['- Current goal: the larger aim that drives them, which may be a life goal; not an errand or plan that ends with the current scene or day', '- Goal: the larger aim that drives them, which may be a life goal; not an errand or plan that ends with the current scene or day'],
+    ['- Reason behind it', '- Motivation: why they want it'],
+    ['- What stands in the way', '- Obstacles: what stands in the way'],
+];
+/** The second goal line of earlier templates. It said the same as the goal above it, so it leaves along with the rename. */
+const TEMPLATE_DROPPED_LINE = '- Wants in the long run';
 
 /** Built-in template lines that gained a hint against recording one scene: [earlier line, current line]. */
 const TEMPLATE_HINT_UPGRADES = [
@@ -234,7 +259,7 @@ const defaultSettings = Object.freeze({
     toneDepth: 4,
     lorePending: {},
     loreDismissed: {},
-    defaultsVersion: 8,
+    defaultsVersion: 9,
     template: DEFAULT_TEMPLATE,
     blocked: {},
 });
@@ -242,6 +267,21 @@ const defaultSettings = Object.freeze({
 // ---------------------------------------------------------------------------
 // Settings and per-chat state
 // ---------------------------------------------------------------------------
+
+function upgradeTemplateLabels(template) {
+    const upgrades = new Map(TEMPLATE_LABEL_UPGRADES);
+    const lines = String(template ?? '').split('\n');
+    const hasStrengths = lines.some(l => /^- Strengths\b/.test(l));
+    // The second goal line goes only where the built-in goal line is still there to take its place.
+    const hasGoal = lines.some(l => l.trimEnd() === TEMPLATE_LABEL_UPGRADES.find(([, next]) => next.startsWith('- Goal:'))[0]);
+    return lines.flatMap((line) => {
+        const key = line.trimEnd();
+        if (key === TEMPLATE_DROPPED_LINE) return hasGoal ? [] : [line];
+        const next = upgrades.get(key);
+        if (!next) return [line];
+        return [hasStrengths ? next.replace('- Strengths\n', '') : next];
+    }).join('\n');
+}
 
 function getSettings() {
     const { extensionSettings } = SillyTavern.getContext();
@@ -310,6 +350,11 @@ function getSettings() {
         const upgrades = new Map(TEMPLATE_HINT_UPGRADES);
         s.template = String(s.template ?? '').split('\n').map(line => upgrades.get(line.trimEnd()) ?? line).join('\n');
         s.defaultsVersion = 8;
+    }
+    if (!fresh && !(s.defaultsVersion >= 9)) {
+        // Plain names for the personality and drive fields. Rewrites only the untouched built-in lines of a saved template.
+        s.template = upgradeTemplateLabels(s.template);
+        s.defaultsVersion = 9;
     }
     return s;
 }
@@ -3874,7 +3919,7 @@ export const __test = {
     DEFAULT_TEMPLATE, parseTemplate, parseSheet, renderSheet, applyUpdate, progressOf, emptyFieldsOf,
     extractJson, buildKeys, buildPrompt, applyResult, emptySheet, setNameField,
     buildInjection, parseNames, openCount, syncEntry, splitSeeds, buildLoreLines, collectLore, loreContent, loreBody, hasForeign, buildTranslatePrompt, DEFAULT_NAME_GUIDE, DEFAULT_CHAR_GUIDE,
-    baseContent, parseBase, buildToneBlock, mostlyForeign, buildBasePrompt, buildWorldAskPrompt, rosterEntries, buildAltNamePrompt, altSources, addAltKeys,
+    baseContent, parseBase, buildToneBlock, mostlyForeign, buildBasePrompt, buildWorldAskPrompt, rosterEntries, buildAltNamePrompt, altSources, addAltKeys, upgradeTemplateLabels,
 };
 
 if (typeof document !== 'undefined' && globalThis.SillyTavern?.getContext) {
