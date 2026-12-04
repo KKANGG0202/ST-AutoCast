@@ -223,6 +223,8 @@ const defaultSettings = Object.freeze({
     enabled: true,
     worldName: '',
     profileId: '',
+    trProfileId: '',
+    trTimeout: 90,
     mode: 'interval',
     interval: 3,
     maxCharacters: 10,
@@ -1062,6 +1064,41 @@ function buildAltNamePrompt(names, lang) {
     ].join('\n');
 }
 
+/** Prompt that changes one existing world note the way the user asks, leaving the rest of it alone. */
+function buildWorldRevisePrompt({ name, kind, lines, instruction, base, lore, settings, context = null, nameLang = 'English' }) {
+    const words = Math.max(20, Math.round(Number(settings.loreTokens || 300) * 0.6));
+    return [
+        '## TASK',
+        'Revise one setting note of a roleplay world the way the INSTRUCTION asks.',
+        '- Change only what the INSTRUCTION asks for. Copy every line it does not touch exactly as it is, word for word.',
+        '- Stay consistent with WORLD SETTING and OTHER NOTES. Never contradict them.',
+        CONTEXT_RULE,
+        '- Keep it concrete and playable: no plot, no scenes, and no named individual characters the note does not already have.',
+        `- Decide nothing about the player character (${USER_TOKEN}).`,
+        `- Concise, factual English, one fact or closely related group of facts per line. The whole note stays within about ${words} words.`,
+        `- Write proper names in ${nameLang}.`,
+        '- BANNED ELEMENTS set by the user. Never include anything matching these:',
+        String(settings.bans ?? '').trim() || 'None.',
+        '',
+        '## WORLD SETTING',
+        toModel(String(base ?? '').trim()) || 'Not written yet.',
+        '',
+        ...contextLines(context),
+        '## OTHER NOTES',
+        lore.length ? lore.map(n => `### ${n.name} (${n.kind})\n${toModel(oneLine(n.text)).slice(0, 400)}`).join('\n') : 'None.',
+        '',
+        '## NOTE TO REVISE',
+        `### ${name} (${kind})`,
+        ...lines.map(l => toModel(l)),
+        '',
+        '## INSTRUCTION',
+        toModel(String(instruction ?? '').trim()),
+        '',
+        '## OUTPUT FORMAT',
+        '{"lines":["first line of the revised note","second line"]}',
+    ].join('\n');
+}
+
 /** Replaces every whole occurrence of the old names in a text. `pairs` is [[old, new]], longest old name first. */
 function swapNames(text, pairs) {
     let out = String(text ?? '');
@@ -1497,24 +1534,50 @@ async function charLimitFor(rec) {
     return Math.floor(limit * text.length / Math.max(1, tokens));
 }
 
-async function callModel(system, user, maxTokens = null) {
+/**
+ * Sends one request to the analysis model. With `translate`, the request may go to the profile chosen for translations
+ * (sent without that profile's preset and asking for the least reasoning), and it is given up after the time limit.
+ */
+async function callModel(system, user, maxTokens = null, { translate = false } = {}) {
     const ctx = SillyTavern.getContext();
     const s = getSettings();
     const limit = maxTokens ?? s.maxTokens;
-    if (s.profileId) {
-        const profiles = ctx.extensionSettings.connectionManager?.profiles ?? [];
-        if (!profiles.some(p => p.id === s.profileId)) {
-            throw new Error('선택한 연결 프로필을 찾을 수 없어요. 설정에서 다시 골라 주세요.');
+    const profiles = ctx.extensionSettings.connectionManager?.profiles ?? [];
+    const own = translate && s.trProfileId && profiles.some(p => p.id === s.trProfileId) ? s.trProfileId : '';
+    const profileId = own || s.profileId;
+    const abort = translate ? new AbortController() : null;
+    const run = async () => {
+        if (profileId) {
+            if (!profiles.some(p => p.id === profileId)) {
+                throw new Error('선택한 연결 프로필을 찾을 수 없어요. 설정에서 다시 골라 주세요.');
+            }
+            const res = await ctx.ConnectionManagerRequestService.sendRequest(
+                profileId,
+                [{ role: 'system', content: system }, { role: 'user', content: user }],
+                limit,
+                { stream: false, extractData: true, includePreset: !own, includeInstruct: true, signal: abort?.signal ?? null },
+                own ? { reasoning_effort: 'min', include_reasoning: false } : {},
+            );
+            return typeof res === 'string' ? res : String(res?.content ?? '');
         }
-        const res = await ctx.ConnectionManagerRequestService.sendRequest(
-            s.profileId,
-            [{ role: 'system', content: system }, { role: 'user', content: user }],
-            limit,
-            { stream: false, extractData: true, includePreset: true, includeInstruct: true },
-        );
-        return typeof res === 'string' ? res : String(res?.content ?? '');
+        return await ctx.generateRaw({ systemPrompt: system, prompt: user, responseLength: limit, trimNames: false });
+    };
+    if (!translate) return await run();
+    const seconds = Math.max(10, Number(s.trTimeout) || 90);
+    let timer = null;
+    try {
+        return await Promise.race([
+            run(),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    abort.abort();
+                    reject(new Error(`번역이 ${seconds}초 안에 끝나지 않아서 멈췄어요. 번역용 연결 프로필을 따로 고르거나 제한 시간을 늘려 보세요.`));
+                }, seconds * 1000);
+            }),
+        ]);
+    } finally {
+        clearTimeout(timer);
     }
-    return await ctx.generateRaw({ systemPrompt: system, prompt: user, responseLength: limit, trimNames: false });
 }
 
 /** Applies a parsed model reply to the world data. Returns a summary. */
@@ -2232,7 +2295,7 @@ async function translateBatch(items, { toEnglish }) {
     let size = 0;
     const flush = async () => {
         if (!chunk.length) return;
-        const raw = await callModel(TRANSLATOR_SYSTEM, buildTranslatePrompt(chunk, { toEnglish, lang }), Math.min(8000, Math.max(Number(s.maxTokens) || 2000, 800 + size)));
+        const raw = await callModel(TRANSLATOR_SYSTEM, buildTranslatePrompt(chunk, { toEnglish, lang }), Math.min(8000, Math.max(Number(s.maxTokens) || 2000, 800 + size)), { translate: true });
         let arr = null;
         try {
             arr = extractJson(raw)?.t;
@@ -2610,6 +2673,8 @@ function renderEditor() {
     const keys = el('input', { class: 'ac-input is-wide', type: 'text', placeholder: '쉼표로 나눠 적어요' });
     keys.value = ed.keys;
     const back = () => { ui.editor = null; renderWindow(); };
+    const askBox = el('input', { class: 'ac-input', type: 'text', maxlength: 300, placeholder: '예: 통금 시간을 자정으로 바꿔줘' });
+    const askBtn = button('고쳐 받기', () => reviseNote(ta, askBox, askBtn));
     return [
         el('div', { class: 'ac-head' }, [
             el('div', { class: 'ac-head-text' }, [
@@ -2620,6 +2685,7 @@ function renderEditor() {
         el('div', { class: 'ac-body is-editor' }, [
             el('label', { class: 'ac-label is-col' }, [el('span', { text: '키워드 (대화에 이 말이 나오면 시트가 들어가요)' }), keys]),
             ed.hidden ? el('div', { class: 'ac-hint', text: '숨은 설정은 가려 두었어요. 저장해도 그대로 남아요.' }) : null,
+            ed.lore ? el('label', { class: 'ac-label is-col' }, [el('span', { text: '말로 고치기 (나머지는 그대로 두고 이 부분만 고쳐 줘요)' }), el('div', { class: 'ac-swap' }, [askBox, askBtn])]) : null,
             ta,
         ]),
         el('div', { class: 'ac-foot' }, [
@@ -2627,6 +2693,67 @@ function renderEditor() {
             button(ed.lore ? '저장' : '시트 저장', () => saveSheet(ta.value, keys.value).catch(err => { console.error(LOG, err); toastr.warning('시트를 저장하지 못했어요.', 'Auto Cast'); }), 'is-primary'),
         ]),
     ];
+}
+
+/** Asks the model to change the note in the editor as the user describes. The result lands in the editor; nothing is saved until the user saves. */
+async function reviseNote(ta, box, btn) {
+    const ed = ui.editor;
+    const ask = String(box.value ?? '').trim();
+    if (!ed || !ed.lore || ed.revBusy) return;
+    if (!ask) {
+        toastr.info('어떻게 고칠지 적어 주세요.', 'Auto Cast');
+        return;
+    }
+    ed.revBusy = true;
+    btn.textContent = '고치는 중…';
+    btn.classList.add('is-busy');
+    try {
+        const s = getSettings();
+        const data = await loadWorld(ed.worldName);
+        const entry = data?.entries?.[ed.uid];
+        if (!entry?.[TAG]) throw new Error('entry is gone');
+        const all = String(ta.value).replace(/\r\n/g, '\n').split('\n');
+        const head = all.filter(l => LORE_HEAD_RE.test(l));
+        const tr = ed.tr ?? {};
+        const body = await intoEnglish(all.filter(l => !LORE_HEAD_RE.test(l) && l.trim()), tr);
+        const kind = LORE_KINDS.includes(entry[TAG].kind) ? entry[TAG].kind : 'place';
+        const name = oneLine((head.find(l => /^#\s/.test(l)) ?? '').replace(/^#\s+/, '')) || entry[TAG].name;
+        const prompt = buildWorldRevisePrompt({
+            name, kind, lines: body, instruction: ask,
+            base: baseEntry(data)?.content ?? '',
+            lore: readLore(data).filter(n => n.uid !== ed.uid),
+            settings: s, context: worldContext(data), nameLang: resolveNameLang(),
+        });
+        const raw = await callModel(WORLD_SYSTEM, prompt);
+        let result;
+        try {
+            result = extractJson(raw);
+        } catch (err) {
+            console.warn(LOG, 'unparseable reply:', raw);
+            throw new Error('고친 내용을 읽지 못했어요. (모델이 JSON이 아닌 답을 보냄)');
+        }
+        const out = (Array.isArray(result?.lines) ? result.lines : []).map(x => oneLine(fromModel(x))).filter(l => l && !LORE_HEAD_RE.test(l));
+        if (!out.length) throw new Error('고친 내용을 받지 못했어요. 다시 시도해 주세요.');
+        if (ui.editor !== ed) return;
+        if (ed.tr) {
+            try {
+                await intoView(out, ed.tr);
+            } catch (err) {
+                console.warn(LOG, 'view translation skipped', err);
+            }
+        }
+        if (ui.editor !== ed) return;
+        ta.value = `${[...head, ...out.map(l => ed.tr?.[l] ?? l)].join('\n')}\n`;
+        ed.value = ta.value;
+        box.value = '';
+        toastr.success('고친 내용을 넣었어요. 읽어 보고 "저장"을 눌러야 반영돼요.', 'Auto Cast');
+    } catch (err) {
+        console.error(LOG, err);
+        sayError(err, '고치지 못했어요. 다시 시도해 주세요.');
+    } finally {
+        ed.revBusy = false;
+        if (btn.isConnected) { btn.textContent = '고쳐 받기'; btn.classList.remove('is-busy'); }
+    }
 }
 
 async function saveSheet(value, keysValue) {
@@ -3219,7 +3346,7 @@ async function alignNames(btn) {
     if (btn) { btn.textContent = '바꾸는 중…'; btn.classList.add('is-busy'); }
     try {
         const view = String(s.viewLang || 'Korean').trim() || 'Korean';
-        const raw = await callModel(TRANSLATOR_SYSTEM, buildAltNamePrompt(names, view), Math.min(8000, Math.max(Number(s.maxTokens) || 2000, 400 + names.length * 60)));
+        const raw = await callModel(TRANSLATOR_SYSTEM, buildAltNamePrompt(names, view), Math.min(8000, Math.max(Number(s.maxTokens) || 2000, 400 + names.length * 60)), { translate: true });
         const res = extractJson(raw)?.t;
         if (!Array.isArray(res) || res.length !== names.length) throw new Error('이름을 받지 못했어요. 답이 잘렸다면 "분석 답변 최대 토큰"을 올려 보세요.');
         const fresh = await loadWorld(worldName);
@@ -3366,7 +3493,7 @@ async function ensureAltKeys(worldName) {
         }
         if (!jobs.length) return false;
         const lang = String(s.viewLang || 'Korean').trim() || 'Korean';
-        const raw = await callModel(TRANSLATOR_SYSTEM, buildAltNamePrompt(jobs.map(j => j.name), lang), Math.min(4000, 400 + jobs.length * 60));
+        const raw = await callModel(TRANSLATOR_SYSTEM, buildAltNamePrompt(jobs.map(j => j.name), lang), Math.min(4000, 400 + jobs.length * 60), { translate: true });
         const res = extractJson(raw)?.t;
         if (!Array.isArray(res) || res.length !== jobs.length) throw new Error('unexpected reply for alternate names');
         const fresh = await loadWorld(worldName);
@@ -3742,7 +3869,7 @@ async function refreshBase() {
     } catch (err) {
         console.warn(LOG, 'view translation failed', err);
         wb.koFailed = true;
-        toastr.warning('번역을 받지 못했어요. 답이 잘렸다면 "분석 답변 최대 토큰"을 올려 보세요. "보기"의 "번역 다시 받기"로 다시 시도할 수 있어요.', 'Auto Cast');
+        koFailToast(err);
         showKoRetry();
     } finally {
         wb.koBusy = false;
@@ -3884,6 +4011,12 @@ async function redoWorldKo() {
     renderWindow();
 }
 
+function koFailToast(err) {
+    const own = typeof err?.message === 'string' && /[\uAC00-\uD7A3]/.test(err.message);
+    const why = own && !err.message.includes('읽지 못했어요') ? err.message : '번역을 받지 못했어요. 답이 잘렸다면 "분석 답변 최대 토큰"을 올려 보세요.';
+    toastr.warning(`${why} "보기"의 "번역 다시 받기"로 다시 시도할 수 있어요.`, 'Auto Cast');
+}
+
 /** Placeholder where a reading translation will appear. */
 function koWait() {
     return el('div', { class: 'ac-ko is-wait', text: ui.koState === 'failed' ? '번역을 받지 못했어요.' : '한글로 옮기는 중…' });
@@ -3932,7 +4065,7 @@ async function ensureLoreKo(worldName) {
             ui.koFailed = sig;
             ui.koState = 'failed';
             console.warn(LOG, 'view translation failed', err);
-            toastr.warning('번역을 받지 못했어요. 답이 잘렸다면 "분석 답변 최대 토큰"을 올려 보세요. "보기"의 "번역 다시 받기"로 다시 시도할 수 있어요.', 'Auto Cast');
+            koFailToast(err);
             showKoRetry();
             changed = true;
             return;
@@ -4104,6 +4237,9 @@ function renderSettingsTab(body) {
                 '자동으로 두면 지금 봇에 연결된 월드인포에 기록해요. 봇에 없으면 채팅에 연결된 월드인포를 써요. 직접 고른 월드인포는 채팅에서 켜져 있어야 프롬프트에 들어가요.'),
             field('분석용 연결 프로필', selectInput('profileId', [['', '지금 채팅 모델'], ...profiles.map(p => [p.id, p.name || p.id])]),
                 '분석과 번역에 쓰는 모델이에요. 고르지 않으면 지금 채팅 모델로 분석하고, 답변이 끝난 뒤에 실행돼요.'),
+            field('번역용 연결 프로필', selectInput('trProfileId', [['', '분석용과 같게'], ...profiles.map(p => [p.id, p.name || p.id])]),
+                '번역에만 쓰는 모델이에요. 따로 고르면 그 프로필의 프리셋은 쓰지 않고, 추론은 가장 낮게 요청해요. 빠르고 싼 모델을 권해요.'),
+            field('번역 제한 시간(초)', numberInput('trTimeout', 10, 600, 10), '이 시간 안에 번역이 안 끝나면 멈추고 실패로 알려요.'),
             field('정원', numberInput('maxCharacters', 1, 100), '이 수를 넘으면 새 인물은 기록하지 않아요.'),
         ]),
         foldGroup('set-rules', '기준', '어떤 인물을 기록하고, 무엇을 적지 않을지', [
@@ -4230,7 +4366,7 @@ export const __test = {
     DEFAULT_TEMPLATE, parseTemplate, parseSheet, renderSheet, applyUpdate, progressOf, emptyFieldsOf,
     extractJson, buildKeys, buildPrompt, applyResult, emptySheet, setNameField,
     buildInjection, parseNames, openCount, syncEntry, splitSeeds, buildLoreLines, collectLore, loreContent, loreBody, hasForeign, buildTranslatePrompt, DEFAULT_NAME_GUIDE, DEFAULT_CHAR_GUIDE,
-    baseContent, parseBase, buildToneBlock, mostlyForeign, buildBasePrompt, buildWorldAskPrompt, rosterEntries, buildAltNamePrompt, altSources, addAltKeys, upgradeTemplateLabels, swapNames,
+    baseContent, parseBase, buildToneBlock, mostlyForeign, buildBasePrompt, buildWorldAskPrompt, rosterEntries, buildAltNamePrompt, altSources, addAltKeys, upgradeTemplateLabels, swapNames, buildWorldRevisePrompt,
 };
 
 if (typeof document !== 'undefined' && globalThis.SillyTavern?.getContext) {
