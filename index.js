@@ -258,6 +258,7 @@ const defaultSettings = Object.freeze({
     loreTokens: 300,
     baseTokens: 400,
     altKeys: true,
+    nameLang: 'auto',
     toneDepth: 4,
     lorePending: {},
     loreDismissed: {},
@@ -1061,6 +1062,18 @@ function buildAltNamePrompt(names, lang) {
     ].join('\n');
 }
 
+/** Replaces every whole occurrence of the old names in a text. `pairs` is [[old, new]], longest old name first. */
+function swapNames(text, pairs) {
+    let out = String(text ?? '');
+    for (const [from, to] of pairs) {
+        const esc = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        // A Latin name must stand alone as a word; other scripts take particles right after the name.
+        const re = mostlyForeign(from) ? new RegExp(esc, 'g') : new RegExp(`(?<![\\p{L}\\p{N}])${esc}(?![\\p{L}\\p{N}])`, 'gu');
+        out = out.replace(re, () => to);
+    }
+    return out;
+}
+
 /** The names of an entry that still need a second-language keyword. */
 function altSources(entry) {
     const meta = entry[TAG];
@@ -1103,7 +1116,7 @@ const BASE_FILL_HINTS = {
 };
 
 /** Prompt that drafts the still-empty parts of a world base from a short idea. `empty` lists the keys to write. */
-function buildBasePrompt({ idea, fields, tone, empty, bans, context = null }) {
+function buildBasePrompt({ idea, fields, tone, empty, bans, context = null, nameLang = 'English' }) {
     const labels = Object.fromEntries([...BASE_FIELDS.map(([key, label]) => [key, label]), ['genre', 'Genre'], ['mood', 'Mood']]);
     const current = { ...fields, genre: tone?.genre, mood: tone?.mood };
     const written = Object.keys(labels).filter(key => oneLine(current[key])).map(key => `- ${labels[key]}: ${toModel(oneLine(current[key]))}`);
@@ -1114,7 +1127,8 @@ function buildBasePrompt({ idea, fields, tone, empty, bans, context = null }) {
         CONTEXT_RULE,
         '- Be specific and playable: concrete names, institutions, and rules a narrator can use at once. No vague atmosphere, no plot, no named individual characters.',
         `- Decide nothing about the player character (${USER_TOKEN}).`,
-        '- Write concise English, one line per field, at most about 60 words each. Keep proper names in the script the user wrote them in; when you invent a name, write it in the language of the IDEA.',
+        '- Write concise English, one line per field, at most about 60 words each.',
+        `- Write every proper name in ${nameLang}, including names the IDEA gives in another language: render those naturally in ${nameLang}.`,
         '- BANNED ELEMENTS set by the user. Never include anything matching these:',
         String(bans ?? '').trim() || 'None.',
         '',
@@ -1134,7 +1148,7 @@ function buildBasePrompt({ idea, fields, tone, empty, bans, context = null }) {
 }
 
 /** Prompt that drafts world notes for a request typed by the user. The reply uses the same "world" shape as the analysis. */
-function buildWorldAskPrompt({ request, base, tone, lore, capacity, settings, context = null }) {
+function buildWorldAskPrompt({ request, base, tone, lore, capacity, settings, context = null, nameLang = 'English' }) {
     const words = Math.max(20, Math.round(Number(settings.loreTokens || 300) * 0.6));
     const limit = Math.max(0, Math.min(4, capacity));
     const t = cleanTone(tone);
@@ -1149,7 +1163,7 @@ function buildWorldAskPrompt({ request, base, tone, lore, capacity, settings, co
         '- Be concrete and playable: how it works day to day, what institution or role runs it, its rules, costs, and consequences. No plot, no scenes, no named individual characters.',
         `- Decide nothing about the player character (${USER_TOKEN}).`,
         ...LORE_KINDS.map(k => `- kind "${k}": ${LORE_KIND_HELP[k]}`),
-        '- "name": short, in the same language and script as the REQUEST and the existing note names. "aliases": up to three other words the story would use for it, in that same script.',
+        `- "name": short, written in ${nameLang} whatever language the REQUEST is in. "aliases": up to three other words the story would use for it, also in ${nameLang}. Inside "text", write proper names in ${nameLang} too.`,
         `- "text": concise, factual English on a single line, at most about ${words} words per note.`,
         `- New notes allowed in this reply: ${limit}. Additions to existing notes do not count toward this limit.`,
         '- If STORY DIRECTION is given, let the details suit that register.',
@@ -1826,7 +1840,7 @@ function newRoleDraft() {
     return { label: '', note: '', count: 1, typedLabel: '', typedNote: '', reviewedLabel: '', reviewedNote: '', review: false, busy: false };
 }
 
-const ui = { overlay: null, tab: 'cast', editor: null, seedShown: new Set(), seedKo: new Set(), seedBusy: new Set(), unfolded: new Set(), roleDraft: newRoleDraft(), wb: null, ask: '', askBusy: false, addBusy: false, loreDraft: { kind: 'place', name: '', text: '' }, koBusy: false, koTried: '', loreStale: false };
+const ui = { overlay: null, tab: 'cast', editor: null, seedShown: new Set(), seedKo: new Set(), seedBusy: new Set(), unfolded: new Set(), roleDraft: newRoleDraft(), wb: null, ask: '', askBusy: false, addBusy: false, loreDraft: { kind: 'place', name: '', text: '' }, koBusy: false, koAgain: false, koTried: '', koFailed: '', koState: '', alignBusy: false, swap: { from: '', to: '' }, swapBusy: false, loreStale: false };
 
 const TABS = [['cast', '인물'], ['roles', '배역'], ['lore', '세계'], ['settings', '설정'], ['template', '시트 양식']];
 
@@ -2897,6 +2911,16 @@ function renderLoreTab(body) {
     body.append(
         group('보기', [
             field('한글로 보기', toggle('showKo', onView)),
+            el('div', { id: 'autocast_koretry', hidden: !(ui.koFailed || ui.wb?.koFailed) }, [actionRow('번역을 받지 못한 내용이 있어요.', [button('번역 다시 받기', () => {
+                ui.koFailed = '';
+                ui.koTried = '';
+                ui.koState = '';
+                if (ui.wb) { ui.wb.koTried = false; ui.wb.koFailed = false; }
+                const box = document.getElementById('autocast_koretry');
+                if (box) box.hidden = true;
+                refreshBase();
+                refreshLore();
+            })])]),
         ]),
         el('div', { id: 'autocast_base', onclick: (e) => { if (e.target.closest?.('.ac-group-head')) setTimeout(growDraft, 0); } }),
         group('세부 항목 짜기', [
@@ -2963,7 +2987,8 @@ async function refreshLore() {
             ]),
             el('div', { class: 'ac-hint', text: p.target === null ? '새 항목이에요.' : (target ? `이미 있는 "${target.name}" 항목에 덧붙여요.` : '덧붙일 항목이 사라져서 새 항목으로 들어가요.') }),
             el('div', { class: 'ac-lore-text' }, [ta]),
-            s.showKo && p.ko?.text && p.ko.src === oneLine(p.text) ? el('div', { class: 'ac-ko', text: p.ko.text }) : null,
+            s.showKo && p.ko?.text && p.ko.src === oneLine(p.text) ? el('div', { class: 'ac-ko', text: p.ko.text })
+                : s.showKo && oneLine(p.text) && !mostlyForeign(p.text) ? koWait() : null,
             el('div', { class: 'ac-role-foot' }, [
                 button('버리기', () => dismissLore(worldName, p.id)),
                 button('월드인포에 넣기', () => approveLore(worldName, p.id).catch(err => { console.error(LOG, err); toastr.warning('넣지 못했어요.', 'Auto Cast'); }), 'is-primary'),
@@ -2982,6 +3007,7 @@ async function refreshLore() {
             text: s.showKo ? n.text.split('\n').map(l => viewTr(n.entry[TAG])[oneLine(l)] ?? l).join('\n') : n.text,
             onclick: (e) => e.currentTarget.classList.toggle('ac-clip'),
         }),
+        s.showKo && n.text.split('\n').some(l => oneLine(l) && !viewTr(n.entry[TAG])[oneLine(l)] && !mostlyForeign(l)) ? koWait() : null,
         el('div', { class: 'ac-role-foot' }, [
             el('div', {}),
             el('div', { class: 'ac-actions' }, [
@@ -3151,6 +3177,171 @@ function worldContext(data) {
         entries.push({ title: oneLine(e.comment) || oneLine(e.key?.[0]) || 'Untitled', text });
     }
     return { card, entries };
+}
+
+/** The language world-building names are written in: the user's choice, or the language the chat is in (English before any chat exists). */
+function resolveNameLang() {
+    const s = getSettings();
+    const view = String(s.viewLang || 'Korean').trim() || 'Korean';
+    if (s.nameLang === 'en') return 'English';
+    if (s.nameLang === 'view') return view;
+    const chat = SillyTavern.getContext().chat ?? [];
+    const recent = chat.slice(-6).map(m => String(m?.mes ?? '')).join(' ');
+    return mostlyForeign(recent) ? view : 'English';
+}
+
+/** Renames the world notes and proposals whose names are in the other language, and carries the new names into every note text. */
+async function alignNames(btn) {
+    const worldName = activeWorld();
+    if (!worldName || ui.alignBusy) return;
+    const s = getSettings();
+    const target = resolveNameLang();
+    const off = (name) => (target === 'English' ? mostlyForeign(name) : !mostlyForeign(name));
+    const pendingList = perWorldList('lorePending', worldName);
+    const data = await loadWorld(worldName);
+    if (!data) return;
+    const names = [];
+    for (const n of [...readLore(data).map(x => x.name), ...pendingList.map(x => oneLine(x.name))]) {
+        if (n && off(n) && !names.some(x => sameName(x, n))) names.push(n);
+    }
+    if (!names.length) {
+        toastr.info(`바꿀 이름이 없어요. 세계 항목 이름이 이미 모두 ${target === 'English' ? '영어' : '보는 언어'}예요.`, 'Auto Cast');
+        return;
+    }
+    ui.alignBusy = true;
+    const label = btn?.textContent;
+    if (btn) { btn.textContent = '바꾸는 중…'; btn.classList.add('is-busy'); }
+    try {
+        const view = String(s.viewLang || 'Korean').trim() || 'Korean';
+        const raw = await callModel(TRANSLATOR_SYSTEM, buildAltNamePrompt(names, view), Math.min(8000, Math.max(Number(s.maxTokens) || 2000, 400 + names.length * 60)));
+        const res = extractJson(raw)?.t;
+        if (!Array.isArray(res) || res.length !== names.length) throw new Error('이름을 받지 못했어요. 답이 잘렸다면 "분석 답변 최대 토큰"을 올려 보세요.');
+        const fresh = await loadWorld(worldName);
+        if (!fresh) return;
+        const lore = readLore(fresh);
+        const pairs = [];
+        names.forEach((old, i) => {
+            const next = oneLine((Array.isArray(res[i]) ? res[i] : [res[i]])[0]);
+            if (!next || next.length > 80 || off(next)) return;
+            if (lore.some(n => sameName(n.name, next)) || pairs.some(([, to]) => sameName(to, next))) return;
+            pairs.push([old, next]);
+        });
+        if (!pairs.length) throw new Error('바꿀 이름을 받지 못했어요. 다시 시도해 주세요.');
+        pairs.sort((a, b) => b[0].length - a[0].length);
+        const renamed = (name) => pairs.find(([from]) => sameName(from, name))?.[1];
+        for (const n of lore) {
+            const e = n.entry;
+            const next = renamed(n.name);
+            e.content = swapNames(e.content, pairs);
+            if (!next) continue;
+            const meta = e[TAG];
+            const keys = [next, ...(Array.isArray(e.key) ? e.key : [])].filter((k, i, all) => all.findIndex(x => sameName(x, k)) === i);
+            e.key = keys;
+            meta.name = next;
+            meta.title = loreTitle(n.kind, next);
+            e.comment = meta.title;
+            // Both spellings are keywords now, so nothing is left to ask for.
+            meta.altFor = [...new Set([...(Array.isArray(meta.altFor) ? meta.altFor : []), ...keys])];
+        }
+        const base = baseEntry(fresh);
+        if (base) base.content = swapNames(base.content, pairs);
+        for (const p of pendingList) {
+            const next = renamed(oneLine(p.name));
+            p.text = swapNames(p.text, pairs);
+            if (!next) continue;
+            p.aliases = [oneLine(p.name), ...(Array.isArray(p.aliases) ? p.aliases : [])].slice(0, 4);
+            p.name = next;
+        }
+        await saveWorld(worldName, fresh);
+        saveSettings();
+        ui.koTried = '';
+        if (ui.wb) { ui.wb.koTried = false; ui.wb.dirtyBase = false; }
+        toastr.success(`이름 ${pairs.length}개를 바꿨어요. 원래 이름은 키워드로 남겨 뒀어요.`, 'Auto Cast');
+    } catch (err) {
+        console.error(LOG, err);
+        sayError(err, '이름을 바꾸지 못했어요. 다시 시도해 주세요.');
+    } finally {
+        ui.alignBusy = false;
+        if (btn?.isConnected) { btn.textContent = label; btn.classList.remove('is-busy'); }
+    }
+}
+
+/** Replaces one name with another in everything this extension wrote to the book: character sheets, world notes, the world base, and waiting proposals. */
+async function renameEverywhere(btn, clear) {
+    const worldName = activeWorld();
+    const from = oneLine(ui.swap.from);
+    const to = oneLine(ui.swap.to);
+    if (!worldName || ui.swapBusy) return;
+    if (from.length < 2 || !to || to.length > 80) {
+        toastr.info('바꿀 이름(2자 이상)과 새 이름을 적어 주세요.', 'Auto Cast');
+        return;
+    }
+    if (sameName(from, to) && from === to) return;
+    const ctx = SillyTavern.getContext();
+    const pairs = [[from, to]];
+    const hit = (text) => swapNames(text, pairs) !== String(text ?? '');
+    const data = await loadWorld(worldName);
+    if (!data) return;
+    const ours = Object.values(data.entries ?? {}).filter(e => e && e[TAG] && typeof e[TAG] === 'object');
+    const pendingList = perWorldList('lorePending', worldName);
+    const touched = ours.filter(e => hit(e.content) || hit(e[TAG].name) || (Array.isArray(e.key) && e.key.some(hit))).length
+        + pendingList.filter(p => hit(p.name) || hit(p.text)).length;
+    if (!touched) {
+        toastr.info(`"${from}"이(가) 들어간 항목이 없어요.`, 'Auto Cast');
+        return;
+    }
+    const taken = ours.some(e => e[TAG].type !== 'base' && sameName(e[TAG].name, to) && !sameName(e[TAG].name, from));
+    if (taken && ours.some(e => e[TAG].type !== 'base' && sameName(e[TAG].name, from))) {
+        toastr.warning(`"${to}"(이)라는 항목이 이미 있어서 바꿀 수 없어요.`, 'Auto Cast');
+        return;
+    }
+    const ok = await ctx.Popup.show.confirm('이름 한번에 바꾸기', `항목 ${touched}개에서 "${from}"을(를) "${to}"(으)로 바꿔요. 되돌릴 수 없고, 채팅 기록은 바뀌지 않아요.`);
+    if (ok !== ctx.POPUP_RESULT.AFFIRMATIVE) return;
+    ui.swapBusy = true;
+    try {
+        const swap = (text) => swapNames(text, pairs);
+        const uniq = (list) => list.map(oneLine).filter((k, i, all) => k && all.findIndex(x => sameName(x, k)) === i);
+        for (const e of ours) {
+            const meta = e[TAG];
+            const renamed = meta.type !== 'base' && hit(meta.name);
+            e.content = swap(e.content);
+            if (Array.isArray(meta.aliases)) meta.aliases = uniq(meta.aliases.map(swap));
+            if (Array.isArray(e.key)) {
+                // Second-language keywords made for the old name go; they are made again for the new one.
+                const stale = renamed && !meta.keysLocked && Array.isArray(meta.alt) ? meta.alt : [];
+                e.key = uniq(e.key.filter(k => !stale.some(a => sameName(a, k))).map(swap));
+                if (stale.length || renamed) { meta.alt = []; meta.altFor = []; }
+            }
+            if (!renamed) continue;
+            const ourTitle = meta.title !== undefined && String(e.comment ?? '') === meta.title;
+            meta.name = swap(meta.name);
+            if (meta.type === 'lore') {
+                meta.title = loreTitle(LORE_KINDS.includes(meta.kind) ? meta.kind : 'place', meta.name);
+                if (ourTitle) e.comment = meta.title;
+            } else {
+                syncEntry(e);
+            }
+        }
+        for (const p of pendingList) {
+            p.name = swap(p.name);
+            p.text = swap(p.text);
+            if (Array.isArray(p.aliases)) p.aliases = uniq(p.aliases.map(swap));
+            delete p.ko;
+        }
+        await saveWorld(worldName, data);
+        saveSettings();
+        ui.koTried = '';
+        if (ui.wb) { ui.wb.koTried = false; ui.wb.dirtyBase = false; }
+        ui.swap = { from: '', to: '' };
+        clear?.();
+        toastr.success(`항목 ${touched}개에서 이름을 바꿨어요.`, 'Auto Cast');
+        ensureAltKeys(worldName).catch(err => console.warn(LOG, 'second-language keywords skipped', err));
+    } catch (err) {
+        console.error(LOG, err);
+        sayError(err, '이름을 바꾸지 못했어요.');
+    } finally {
+        ui.swapBusy = false;
+    }
 }
 
 /**
@@ -3358,7 +3549,7 @@ function fillBase() {
             toastr.info('아이디어를 한두 줄 적어 주세요.', 'Auto Cast');
             return;
         }
-        const raw = await callModel(WORLD_SYSTEM, buildBasePrompt({ idea: wb.idea, fields: wb.fields, tone: wb.tone, empty, bans: getSettings().bans, context: worldContext(await loadWorld(wb.worldName)) }));
+        const raw = await callModel(WORLD_SYSTEM, buildBasePrompt({ idea: wb.idea, fields: wb.fields, tone: wb.tone, empty, bans: getSettings().bans, context: worldContext(await loadWorld(wb.worldName)), nameLang: resolveNameLang() }));
         let result;
         try {
             result = extractJson(raw);
@@ -3476,9 +3667,10 @@ function actionRow(hint, buttons) {
 function renderWorldDraft(wb) {
     const s = getSettings();
     const inChat = hasChat();
+    const koNote = wb.koBusy ? '한글로 옮기는 중…' : (wb.koFailed ? '번역을 받지 못했어요.' : '');
     const busyBtn = (tag, label, busyLabel, onclick, variant = '') => button(tag && wb.busy === tag ? busyLabel : label, wb.busy ? () => {} : onclick, `${variant}${tag && wb.busy === tag ? ' is-busy' : ''}`.trim());
     return [
-        foldGroup('wb-base', '세계관 기초', '채팅에 항상 들어가는 핵심 설정이에요. 짧을수록 좋아요.', [
+        foldGroup('wb-base', '세계관 기초', koNote || '채팅에 항상 들어가는 핵심 설정이에요. 짧을수록 좋아요.', [
             stacked('아이디어', draftInput(wb, 'idea', '', { placeholder: '예: 귀족만 마법을 쓰는 왕국의 마법학교' }), '한두 줄만 적고 "빈칸 채우기"를 누르면 아래 빈칸을 채워 줘요. 이미 쓴 칸은 건드리지 않아요.'),
             actionRow('', [busyBtn('fill', '빈칸 채우기', '채우는 중…', fillBase)]),
             ...BASE_FIELDS.map(([k, , label, placeholder]) => stacked(label, draftInput(wb.fields, k, 'dirtyBase', { placeholder }))),
@@ -3487,7 +3679,7 @@ function renderWorldDraft(wb) {
                 busyBtn('base', '저장', '저장하는 중…', saveBase, 'is-primary'),
             ]),
         ]),
-        foldGroup('wb-tone', '전개 방향', inChat ? '이 채팅을 어떤 맛으로 굴릴지 가볍게 일러둬요.' : '채팅을 열지 않아서 세계관 기본값을 고치는 중이에요.', [
+        foldGroup('wb-tone', '전개 방향', koNote || (inChat ? '이 채팅을 어떤 맛으로 굴릴지 가볍게 일러둬요.' : '채팅을 열지 않아서 세계관 기본값을 고치는 중이에요.'), [
             inChat ? field('이 채팅에 넣기', switchEl(!getChatState().toneOff, (value) => {
                 getChatState().toneOff = !value;
                 saveChatState();
@@ -3530,18 +3722,28 @@ async function refreshBase() {
         box.replaceChildren();
         return;
     }
+    const needKo = getSettings().showKo && !wb.busy && !wb.koTried;
+    if (needKo) {
+        wb.koTried = true;
+        wb.koBusy = true;
+        wb.koFailed = false;
+    }
     box.replaceChildren(...renderWorldDraft(wb));
     growDraft();
-    if (getSettings().showKo && !wb.busy && !wb.koTried) {
-        wb.koTried = true;
-        ensureDraftKo(wb)
-            .then((changed) => {
-                if (!changed || ui.wb !== wb) return;
-                // Redrawing takes the keyboard away, so wait until the user has left the form.
-                if (box.contains(document.activeElement)) wb.stale = true; else refreshBase();
-            })
-            .catch(err => console.warn(LOG, 'view translation skipped', err));
+    if (!needKo) return;
+    try {
+        await ensureDraftKo(wb);
+    } catch (err) {
+        console.warn(LOG, 'view translation failed', err);
+        wb.koFailed = true;
+        toastr.warning('번역을 받지 못했어요. 답이 잘렸다면 "분석 답변 최대 토큰"을 올려 보세요. "보기"의 "번역 다시 받기"로 다시 시도할 수 있어요.', 'Auto Cast');
+        showKoRetry();
+    } finally {
+        wb.koBusy = false;
     }
+    if (ui.wb !== wb || !box.isConnected) return;
+    // Redrawing takes the keyboard away, so wait until the user has left the form.
+    if (box.contains(document.activeElement)) wb.stale = true; else refreshBase();
 }
 
 /** Asks the model for world notes that answer what the user typed. The drafts land in the approval list. */
@@ -3567,7 +3769,7 @@ async function askWorld(btn) {
         const pendingList = perWorldList('lorePending', worldName);
         const capacity = loreCapacity(worldName, lore.length);
         const roster = readRoster(data, parseTemplate(s.template));
-        const prompt = buildWorldAskPrompt({ request, base: baseEntry(data)?.content ?? '', tone: effectiveTone(data), lore, capacity, settings: s, context: worldContext(data) });
+        const prompt = buildWorldAskPrompt({ request, base: baseEntry(data)?.content ?? '', tone: effectiveTone(data), lore, capacity, settings: s, context: worldContext(data), nameLang: resolveNameLang() });
         const raw = await callModel(WORLD_SYSTEM, prompt);
         let result;
         try {
@@ -3636,11 +3838,27 @@ async function addLore(btn, clear) {
     }
 }
 
+/** Placeholder where a reading translation will appear. */
+function koWait() {
+    return el('div', { class: 'ac-ko is-wait', text: ui.koState === 'failed' ? '번역을 받지 못했어요.' : '한글로 옮기는 중…' });
+}
+
+function showKoRetry() {
+    const box = document.getElementById('autocast_koretry');
+    if (box) box.hidden = false;
+}
+
 /** Fetches reading translations for the notes and proposals on screen, once per set of texts. */
 async function ensureLoreKo(worldName) {
     const s = getSettings();
-    if (ui.koBusy || !s.showKo) return;
+    if (!s.showKo) return;
+    if (ui.koBusy) {
+        // A request that arrives while one is running is not dropped: it runs again once that one ends.
+        ui.koAgain = true;
+        return;
+    }
     ui.koBusy = true;
+    ui.koAgain = false;
     let changed = false;
     try {
         const data = await loadWorld(worldName);
@@ -3658,9 +3876,23 @@ async function ensureLoreKo(worldName) {
             if (text && !mostlyForeign(text) && p.ko?.src !== text) jobs.push({ text, pid: p.id });
         }
         const sig = jobs.map(j => j.text).join('\n');
-        if (!jobs.length || sig === ui.koTried) return;
+        if (!jobs.length || sig === ui.koTried || sig === ui.koFailed) return;
+        let res;
+        ui.koState = 'busy';
+        try {
+            res = await translateBatch(jobs.map(j => j.text), { toEnglish: false });
+        } catch (err) {
+            // Shown once; the same texts are not retried on their own until the user asks.
+            ui.koFailed = sig;
+            ui.koState = 'failed';
+            console.warn(LOG, 'view translation failed', err);
+            toastr.warning('번역을 받지 못했어요. 답이 잘렸다면 "분석 답변 최대 토큰"을 올려 보세요. "보기"의 "번역 다시 받기"로 다시 시도할 수 있어요.', 'Auto Cast');
+            showKoRetry();
+            changed = true;
+            return;
+        }
+        ui.koState = res.every(Boolean) ? '' : 'failed';
         ui.koTried = sig;
-        const res = await translateBatch(jobs.map(j => j.text), { toEnglish: false });
         const fresh = await loadWorld(worldName);
         let worldChanged = false;
         jobs.forEach((job, i) => {
@@ -3682,10 +3914,12 @@ async function ensureLoreKo(worldName) {
         changed = changed || worldChanged;
     } finally {
         ui.koBusy = false;
+        if (ui.koAgain) setTimeout(() => ensureLoreKo(activeWorld()).catch(err => console.warn(LOG, 'view translation skipped', err)), 0);
+        if (changed) {
+            const box = document.getElementById('autocast_lore');
+            if (box?.contains(document.activeElement)) ui.loreStale = true; else refreshLore();
+        }
     }
-    if (!changed) return;
-    const box = document.getElementById('autocast_lore');
-    if (box?.contains(document.activeElement)) ui.loreStale = true; else refreshLore();
 }
 
 function field(label, control, hint) {
@@ -3800,6 +4034,13 @@ function renderSettingsTab(body) {
     const names = getWorldNames().slice().sort((a, b) => a.localeCompare(b));
     const profiles = ctx.extensionSettings.connectionManager?.profiles ?? [];
     const resync = () => syncAllEntries().catch(err => console.error(LOG, err));
+    const swapFrom = el('input', { class: 'ac-input', type: 'text', maxlength: 80, placeholder: '바꿀 이름' });
+    swapFrom.value = ui.swap.from;
+    swapFrom.addEventListener('input', () => { ui.swap.from = swapFrom.value; });
+    const swapTo = el('input', { class: 'ac-input', type: 'text', maxlength: 80, placeholder: '새 이름' });
+    swapTo.value = ui.swap.to;
+    swapTo.addEventListener('input', () => { ui.swap.to = swapTo.value; });
+    const swapRow = el('div', { class: 'ac-swap' }, [swapFrom, el('span', { text: '\u2192', 'aria-hidden': 'true' }), swapTo]);
     const intervalField = field('몇 턴마다', numberInput('interval', 1, 50));
     const syncInterval = () => { intervalField.style.display = getSettings().mode === 'interval' ? '' : 'none'; };
     syncInterval();
@@ -3844,6 +4085,10 @@ function renderSettingsTab(body) {
             depthField,
             field('순서', numberInput('entryOrder', 0, 9999), '같은 위치에 들어가는 항목끼리의 순서예요. 실리태번 기본값은 100이에요.'),
             field('키워드를 두 언어로 넣기', toggle('altKeys'), '이름이 한글이면 영어 표기를, 영어면 한글 표기를 키워드에 함께 넣어요. 어느 언어로 채팅해도 항목이 불려 와요. 키워드를 직접 고친 항목은 건드리지 않아요.'),
+            field('세계 항목 이름 언어', selectInput('nameLang', [['auto', '자동 (채팅 언어)'], ['en', '영어'], ['view', `보는 언어 (${getSettings().viewLang || 'Korean'})`]]), '"빈칸 채우기"와 "같이 짜기"가 장소나 조직 이름을 어느 언어로 지을지예요. 자동은 최근 채팅의 언어를 따르고, 채팅이 없으면 영어예요.'),
+            actionRow('이미 만든 세계 항목과 제안의 이름을 위 언어로 바꿔요. 원래 이름은 키워드로 남아요.', [button('기존 이름 바꾸기', (e) => alignNames(e?.currentTarget))]),
+            stacked('이름 한번에 바꾸기', swapRow, '인물 시트, 세계 항목, 세계관 기초, 승인을 기다리는 제안에서 이 이름을 모두 찾아 바꿔요. 채팅 기록은 바뀌지 않아요.'),
+            actionRow('', [button('모두 바꾸기', (e) => renameEverywhere(e?.currentTarget, () => { swapFrom.value = ''; swapTo.value = ''; }))]),
             el('div', { class: 'ac-field' }, [el('div', { class: 'ac-hint', text: '넣는 위치와 순서는 앞으로 새로 만들어지는 항목에만 적용돼요. 이미 만들어진 항목과 월드인포 편집기에서 직접 고친 값은 건드리지 않아요.' })]),
         ]),
         foldGroup('set-seeds', '숨은 설정', '일부 인물에게 비밀 설정을 심어 두기', [
@@ -3939,7 +4184,7 @@ export const __test = {
     DEFAULT_TEMPLATE, parseTemplate, parseSheet, renderSheet, applyUpdate, progressOf, emptyFieldsOf,
     extractJson, buildKeys, buildPrompt, applyResult, emptySheet, setNameField,
     buildInjection, parseNames, openCount, syncEntry, splitSeeds, buildLoreLines, collectLore, loreContent, loreBody, hasForeign, buildTranslatePrompt, DEFAULT_NAME_GUIDE, DEFAULT_CHAR_GUIDE,
-    baseContent, parseBase, buildToneBlock, mostlyForeign, buildBasePrompt, buildWorldAskPrompt, rosterEntries, buildAltNamePrompt, altSources, addAltKeys, upgradeTemplateLabels,
+    baseContent, parseBase, buildToneBlock, mostlyForeign, buildBasePrompt, buildWorldAskPrompt, rosterEntries, buildAltNamePrompt, altSources, addAltKeys, upgradeTemplateLabels, swapNames,
 };
 
 if (typeof document !== 'undefined' && globalThis.SillyTavern?.getContext) {

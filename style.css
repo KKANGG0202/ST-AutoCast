@@ -826,6 +826,25 @@
     white-space: pre-line !important;
 }
 
+#autocast_overlay .ac-swap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+#autocast_overlay .ac-swap .ac-input {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+#autocast_overlay .ac-ko.is-wait {
+    color: var(--ac-slate);
+}
+
+#autocast_overlay .ac-more + .ac-ko {
+    margin-top: 4px;
+}
+
 #autocast_overlay .ac-lore-text + .ac-ko {
     margin-top: 6px;
 }
