@@ -1537,14 +1537,16 @@ async function charLimitFor(rec) {
 /**
  * Sends one request to the analysis model. With `translate`, the request may go to the profile chosen for translations
  * (sent without that profile's preset and asking for the least reasoning), and it is given up after the time limit.
+ * With `light`, a small job goes to the analysis profile the same lean way; without a profile it runs like any other request.
  */
-async function callModel(system, user, maxTokens = null, { translate = false } = {}) {
+async function callModel(system, user, maxTokens = null, { translate = false, light = false } = {}) {
     const ctx = SillyTavern.getContext();
     const s = getSettings();
     const limit = maxTokens ?? s.maxTokens;
     const profiles = ctx.extensionSettings.connectionManager?.profiles ?? [];
     const own = translate && s.trProfileId && profiles.some(p => p.id === s.trProfileId) ? s.trProfileId : '';
     const profileId = own || s.profileId;
+    const lean = !!own || (light && !!profileId);
     const abort = translate ? new AbortController() : null;
     const run = async () => {
         if (profileId) {
@@ -1555,8 +1557,8 @@ async function callModel(system, user, maxTokens = null, { translate = false } =
                 profileId,
                 [{ role: 'system', content: system }, { role: 'user', content: user }],
                 limit,
-                { stream: false, extractData: true, includePreset: !own, includeInstruct: true, signal: abort?.signal ?? null },
-                own ? { reasoning_effort: 'min', include_reasoning: false } : {},
+                { stream: false, extractData: true, includePreset: !lean, includeInstruct: true, signal: abort?.signal ?? null },
+                lean ? { reasoning_effort: 'min', include_reasoning: false } : {},
             );
             return typeof res === 'string' ? res : String(res?.content ?? '');
         }
@@ -2674,7 +2676,8 @@ function renderEditor() {
     keys.value = ed.keys;
     const back = () => { ui.editor = null; renderWindow(); };
     const askBox = el('input', { class: 'ac-input', type: 'text', maxlength: 300, placeholder: '예: 통금 시간을 자정으로 바꿔줘' });
-    const askBtn = button('고쳐 받기', () => reviseNote(ta, askBox, askBtn));
+    const askNote = el('div', { class: 'ac-hint' });
+    const askBtn = button('고쳐 받기', () => reviseNote(ta, askBox, askBtn, askNote));
     return [
         el('div', { class: 'ac-head' }, [
             el('div', { class: 'ac-head-text' }, [
@@ -2685,7 +2688,7 @@ function renderEditor() {
         el('div', { class: 'ac-body is-editor' }, [
             el('label', { class: 'ac-label is-col' }, [el('span', { text: '키워드 (대화에 이 말이 나오면 시트가 들어가요)' }), keys]),
             ed.hidden ? el('div', { class: 'ac-hint', text: '숨은 설정은 가려 두었어요. 저장해도 그대로 남아요.' }) : null,
-            ed.lore ? el('label', { class: 'ac-label is-col' }, [el('span', { text: '말로 고치기 (나머지는 그대로 두고 이 부분만 고쳐 줘요)' }), el('div', { class: 'ac-swap' }, [askBox, askBtn])]) : null,
+            ed.lore ? el('label', { class: 'ac-label is-col' }, [el('span', { text: '말로 고치기 (나머지는 그대로 두고 이 부분만 고쳐 줘요)' }), el('div', { class: 'ac-swap' }, [askBox, askBtn]), askNote]) : null,
             ta,
         ]),
         el('div', { class: 'ac-foot' }, [
@@ -2696,7 +2699,7 @@ function renderEditor() {
 }
 
 /** Asks the model to change the note in the editor as the user describes. The result lands in the editor; nothing is saved until the user saves. */
-async function reviseNote(ta, box, btn) {
+async function reviseNote(ta, box, btn, note) {
     const ed = ui.editor;
     const ask = String(box.value ?? '').trim();
     if (!ed || !ed.lore || ed.revBusy) return;
@@ -2705,8 +2708,10 @@ async function reviseNote(ta, box, btn) {
         return;
     }
     ed.revBusy = true;
+    const stage = (text) => { if (note?.isConnected) note.textContent = text; };
     btn.textContent = '고치는 중…';
     btn.classList.add('is-busy');
+    stage('고치는 중이에요. 모델이 답할 때까지 조금 걸려요.');
     try {
         const s = getSettings();
         const data = await loadWorld(ed.worldName);
@@ -2724,7 +2729,7 @@ async function reviseNote(ta, box, btn) {
             lore: readLore(data).filter(n => n.uid !== ed.uid),
             settings: s, context: worldContext(data), nameLang: resolveNameLang(),
         });
-        const raw = await callModel(WORLD_SYSTEM, prompt);
+        const raw = await callModel(WORLD_SYSTEM, prompt, null, { light: true });
         let result;
         try {
             result = extractJson(raw);
@@ -2735,23 +2740,38 @@ async function reviseNote(ta, box, btn) {
         const out = (Array.isArray(result?.lines) ? result.lines : []).map(x => oneLine(fromModel(x))).filter(l => l && !LORE_HEAD_RE.test(l));
         if (!out.length) throw new Error('고친 내용을 받지 못했어요. 다시 시도해 주세요.');
         if (ui.editor !== ed) return;
-        if (ed.tr) {
+        // The result goes in at once; lines that have no reading translation yet follow when it arrives.
+        const show = () => {
+            ta.value = `${[...head, ...out.map(l => ed.tr?.[l] ?? l)].join('\n')}\n`;
+            ed.value = ta.value;
+            return ta.value;
+        };
+        let shown = show();
+        box.value = '';
+        toastr.success('고친 내용을 넣었어요. 읽어 보고 "저장"을 눌러야 반영돼요.', 'Auto Cast');
+        const missing = () => out.filter(l => !ed.tr?.[l] && !mostlyForeign(l));
+        if (ed.tr && missing().length) {
+            stage('고친 내용을 한글로 옮기는 중…');
+            let why = '';
             try {
                 await intoView(out, ed.tr);
             } catch (err) {
-                console.warn(LOG, 'view translation skipped', err);
+                console.warn(LOG, 'view translation failed', err);
+                why = typeof err?.message === 'string' && /[\uAC00-\uD7A3]/.test(err.message) ? err.message : '';
+            }
+            if (ui.editor !== ed) return;
+            // Only when the user has not typed in the meantime.
+            if (ta.value === shown) shown = show();
+            if (missing().length) {
+                toastr.warning(`${why || '고친 줄을 한글로 옮기지 못했어요.'} 영어로 보이는 줄은 이대로 저장해도 되고, 저장한 뒤 목록에서 다시 번역돼요.`, 'Auto Cast');
             }
         }
-        if (ui.editor !== ed) return;
-        ta.value = `${[...head, ...out.map(l => ed.tr?.[l] ?? l)].join('\n')}\n`;
-        ed.value = ta.value;
-        box.value = '';
-        toastr.success('고친 내용을 넣었어요. 읽어 보고 "저장"을 눌러야 반영돼요.', 'Auto Cast');
     } catch (err) {
         console.error(LOG, err);
         sayError(err, '고치지 못했어요. 다시 시도해 주세요.');
     } finally {
         ed.revBusy = false;
+        stage('');
         if (btn.isConnected) { btn.textContent = '고쳐 받기'; btn.classList.remove('is-busy'); }
     }
 }
