@@ -4,7 +4,9 @@
 const MODULE = 'auto_cast';
 const TAG = 'autocast';
 const LOG = '[AutoCast]';
-const USER_TOKEN = '<USER>';
+// Stands for {{user}} in everything sent to the analysis model. It must not be a SillyTavern macro: the earlier
+// "<USER>" is a legacy one, and requests through the chat model had it replaced by the persona's name on the way out.
+const USER_TOKEN = '[[USER]]';
 const EMPTY_VALUE_RE = /^(unknown|n\/a|none|null|not (yet )?(stated|established|mentioned|specified|known|shown)|unspecified|tbd|\?+|-+)\.?$/i;
 const LONG_VALUE = 110;
 const SEED_TITLE = 'NOT YET REVEALED';
@@ -443,7 +445,7 @@ function toModel(s) {
 }
 
 function fromModel(s) {
-    return String(s ?? '').replace(/<\s*USER\s*>/gi, '{{user}}');
+    return String(s ?? '').replace(/\[\[\s*USER\s*\]\]|<\s*USER\s*>/gi, '{{user}}');
 }
 
 /**
@@ -2368,15 +2370,24 @@ function formSlots(ed, { withLabels = true } = {}) {
     return slots;
 }
 
+/** A label translation is usable when it exists and still says {{user}} wherever the label does. */
+function labelTrOk(label, translated) {
+    return !!translated && (!/\{\{user\}\}/i.test(label) || /\{\{user\}\}/i.test(translated));
+}
+/** Labels already asked for in this session, so a label the model keeps getting wrong is not requested on every visit. */
+const labelTried = new Set();
+
 async function ensureTranslations() {
     const ed = ui.editor;
     if (!ed || ed.mode !== 'form' || ed.busy) return;
     const s = getSettings();
     if (!s.labelTr || typeof s.labelTr !== 'object') s.labelTr = {};
+    // Label translations are shared by every chat, so one that has a player's name written into it is thrown away and fetched again.
+    const need = (label) => !labelTrOk(label, s.labelTr[label]) && !labelTried.has(label);
     const labels = [];
     for (const sec of ed.tpl) {
-        if (!s.labelTr[sec.title]) labels.push(sec.title);
-        for (const f of sec.fields) if (!s.labelTr[f.label]) labels.push(f.label);
+        if (need(sec.title)) labels.push(sec.title);
+        for (const f of sec.fields) if (need(f.label)) labels.push(f.label);
     }
     const values = [];
     for (const slot of formSlots(ed)) {
@@ -2388,7 +2399,10 @@ async function ensureTranslations() {
     ed.busy = '한글로 옮기는 중…';
     renderWindow();
     const result = await translateBatch([...uniqueLabels, ...values], { toEnglish: false });
-    uniqueLabels.forEach((l, i) => { if (result[i]) s.labelTr[l] = result[i]; });
+    uniqueLabels.forEach((l, i) => {
+        labelTried.add(l);
+        if (labelTrOk(l, result[i])) s.labelTr[l] = result[i]; else delete s.labelTr[l];
+    });
     const fetched = {};
     values.forEach((v, i) => { const t = result[uniqueLabels.length + i]; if (t) { ed.tr[v] = t; fetched[v] = t; } });
     if (uniqueLabels.length) saveSettings();
@@ -2438,7 +2452,7 @@ function removeMark(onclick) {
 function renderForm() {
     const ed = ui.editor;
     const s = getSettings();
-    const lt = (text) => (ed.showKo && s.labelTr?.[text]) ? s.labelTr[text] : '';
+    const lt = (text) => (ed.showKo && labelTrOk(text, s.labelTr?.[text])) ? s.labelTr[text] : '';
     const rerender = () => renderWindow();
     const body = el('div', { class: 'ac-body' });
 
