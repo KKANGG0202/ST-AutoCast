@@ -2323,16 +2323,17 @@ async function ensureTranslations() {
     ed.busy = '한글로 옮기는 중…';
     renderWindow();
     const result = await translateBatch([...uniqueLabels, ...values], { toEnglish: false });
-    if (ui.editor !== ed) return;
     uniqueLabels.forEach((l, i) => { if (result[i]) s.labelTr[l] = result[i]; });
     const fetched = {};
     values.forEach((v, i) => { const t = result[uniqueLabels.length + i]; if (t) { ed.tr[v] = t; fetched[v] = t; } });
     if (uniqueLabels.length) saveSettings();
+    // Keep what was just translated with the entry, so reading the sheet again costs nothing: also when it was closed
+    // without saving, or closed while the translation was still on its way.
+    if (Object.keys(fetched).length) keepSheetTr(ed.worldName, ed.uid, fetched).catch(err => console.warn(LOG, 'translations not kept', err));
+    if (ui.editor !== ed) return;
     ed.busy = '';
     ed.dirtyTr = true;
     renderWindow();
-    // Keep what was just translated with the entry, so reading the sheet again costs nothing even when it is closed without saving.
-    if (Object.keys(fetched).length) keepSheetTr(ed.worldName, ed.uid, fetched).catch(err => console.warn(LOG, 'translations not kept', err));
 }
 
 async function keepSheetTr(worldName, uid, fetched) {
@@ -2394,6 +2395,11 @@ function renderForm() {
                 renderWindow();
                 if (ed.showKo) ensureTranslations().catch(reportFormError);
             }),
+            ed.showKo && !ed.busy ? button('다시 번역', () => {
+                // Drops the translations of this sheet and fetches them again.
+                ed.tr = {};
+                ensureTranslations().catch(reportFormError);
+            }) : null,
         ]),
         el('div', { class: 'ac-group' }, [el('div', { class: 'ac-sheet' }, [
             el('div', { class: 'ac-field' }, [el('label', { class: 'ac-label is-col' }, [el('span', { text: '이름' }), nameInput])]),
@@ -2900,8 +2906,7 @@ function renderLoreTab(body) {
     const onView = () => {
         if (ui.wb) { ui.wb.koTried = false; reviewDraft(ui.wb); }
         ui.koTried = '';
-        refreshBase();
-        refreshLore();
+        renderWindow();
     };
     // A redraw that had to wait for the user to leave a form happens here.
     body.addEventListener('focusout', () => setTimeout(() => {
@@ -2921,6 +2926,7 @@ function renderLoreTab(body) {
                 refreshBase();
                 refreshLore();
             })])]),
+            getSettings().showKo ? actionRow('', [button('번역 새로 받기', () => redoWorldKo().catch(err => { console.error(LOG, err); sayError(err, '하지 못했어요. 다시 시도해 주세요.'); }))]) : null,
         ]),
         el('div', { id: 'autocast_base', onclick: (e) => { if (e.target.closest?.('.ac-group-head')) setTimeout(growDraft, 0); } }),
         group('세부 항목 짜기', [
@@ -3836,6 +3842,46 @@ async function addLore(btn, clear) {
         ui.addBusy = false;
         if (btn?.isConnected) { btn.textContent = '월드인포에 넣기'; btn.classList.remove('is-busy'); }
     }
+}
+
+/** Throws away every reading translation of the world tab and fetches them again, for when the wording is not to the user's liking. */
+async function redoWorldKo() {
+    const worldName = activeWorld();
+    if (!worldName || ui.koBusy || ui.wb?.koBusy || ui.wb?.busy) {
+        toastr.info('지금 번역하는 중이에요. 끝난 뒤에 다시 눌러 주세요.', 'Auto Cast');
+        return;
+    }
+    if (ui.wb?.dirtyBase || ui.wb?.dirtyTone) {
+        toastr.info('세계관 기초나 전개 방향에 저장하지 않은 내용이 있어요. 먼저 저장해 주세요.', 'Auto Cast');
+        return;
+    }
+    const ctx = SillyTavern.getContext();
+    const ok = await ctx.Popup.show.confirm('번역 새로 받기', '세계 탭의 번역을 모두 지우고 새로 받아요. 한글로 직접 적었던 문장도 새 번역으로 바뀌어 보여요. (저장된 영어 원문은 그대로예요.)');
+    if (ok !== ctx.POPUP_RESULT.AFFIRMATIVE) return;
+    const data = await loadWorld(worldName);
+    if (!data) return;
+    let touched = false;
+    for (const e of Object.values(data.entries ?? {})) {
+        const meta = e?.[TAG];
+        if (!meta || typeof meta !== 'object' || (meta.type !== 'lore' && meta.type !== 'base') || !meta.tr) continue;
+        delete meta.tr;
+        delete meta.trLang;
+        touched = true;
+    }
+    for (const p of perWorldList('lorePending', worldName)) delete p.ko;
+    saveSettings();
+    if (hasChat()) {
+        const st = getChatState();
+        delete st.toneTr;
+        delete st.toneTrLang;
+        saveChatState();
+    }
+    ui.wb = null;
+    ui.koTried = '';
+    ui.koFailed = '';
+    ui.koState = '';
+    if (touched) await saveWorld(worldName, data);
+    renderWindow();
 }
 
 /** Placeholder where a reading translation will appear. */
