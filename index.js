@@ -1496,7 +1496,7 @@ async function updateInjection() {
         if (activeWorld()) {
             try {
                 data = await loadWorld(activeWorld());
-                if (data) seatsLeft = s.maxCharacters - rosterEntries(data).length;
+                if (data) seatsLeft = s.maxCharacters - rosterEntries(data).filter(e => !e.disable).length;
             } catch (err) {
                 console.debug(LOG, 'seat count skipped', err);
             }
@@ -1714,9 +1714,13 @@ async function analyze(snapshot, { manual = false } = {}) {
         const tpl = parseTemplate(s.template);
         if (!tpl.length) throw new Error('시트 양식이 비어 있어요.');
 
-        const roster = readRoster(data, tpl);
+        // A character whose entry the user switched off in World Info is left alone: no updates, no seat taken,
+        // and its names are passed as excluded so that no second sheet is started for it.
+        const everyone = readRoster(data, tpl);
+        const roster = everyone.filter(r => !r.entry.disable);
+        const switchedOff = everyone.filter(r => r.entry.disable);
         let synced = false;
-        for (const r of roster) if (syncEntry(r.entry)) synced = true;
+        for (const r of everyone) if (syncEntry(r.entry)) synced = true;
         // Not everyone carries a secret: each character is rolled once, when their sheet has enough on it.
         for (const r of roster) {
             r.wantSeeds = false;
@@ -1730,11 +1734,14 @@ async function analyze(snapshot, { manual = false } = {}) {
         }
         for (const r of roster) r.full = s.sheetTokens > 0 && (await countTokens(r.entry.content)) >= s.sheetTokens;
         const excluded = excludedNames(data);
+        for (const name of switchedOff.flatMap(r => [r.name, ...r.aliases])) {
+            if (name && !excluded.some(x => sameName(x, name))) excluded.push(name);
+        }
         const blocked = [...blockedFor(worldName)];
         const slots = Math.max(0, s.maxCharacters - roster.length);
         const sameChat = currentChatId() === snapshot.chatId;
         const roles = sameChat ? chatRoles() : [];
-        const releasedAny = releaseMissing(roles, roster);
+        const releasedAny = releaseMissing(roles, everyone);
         const lore = readLore(data);
         const lorePending = perWorldList('lorePending', worldName);
         const loreDismissed = perWorldList('loreDismissed', worldName);
@@ -2085,7 +2092,7 @@ async function refreshRoster() {
     if (token !== rosterToken) return;
     const roles = hasChat() ? chatRoles() : [];
     if (roles.length && releaseMissing(roles, roster)) saveChatState();
-    renderSeats(roster.length, s.maxCharacters);
+    renderSeats(roster.filter(r => !r.entry.disable).length, s.maxCharacters);
     box.replaceChildren(...roster.map((r, i) => {
         const p = progressOf(r.sheet, tpl);
         const strip = el('div', { class: 'ac-strip', title: '섹션별로 채워진 정도' }, tpl.map(sec => {
@@ -2094,9 +2101,10 @@ async function refreshRoster() {
             return seg;
         }));
         const full = s.sheetTokens > 0 && tokens[i] >= s.sheetTokens;
-        return el('div', { class: 'ac-row' }, [
+        return el('div', { class: `ac-row${r.entry.disable ? ' is-off' : ''}` }, [
             el('div', { class: 'ac-row-head' }, [
                 el('div', { class: 'ac-name', text: r.name }),
+                r.entry.disable ? el('div', { class: 'ac-tag is-off', title: '월드인포에서 꺼 둔 항목이에요. 채팅에 들어가지 않고, 새로 기록하지도 않아요.', text: '꺼짐' }) : null,
                 roleOf(roles, r.name) ? el('div', { class: 'ac-tag', text: roleOf(roles, r.name).shown || roleOf(roles, r.name).label }) : null,
                 el('div', { class: `ac-count${full ? ' is-full' : ''}`, text: `${tokens[i].toLocaleString()} / ${Number(s.sheetTokens).toLocaleString()} 토큰` }),
             ]),

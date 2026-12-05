@@ -739,6 +739,17 @@
     white-space: nowrap;
 }
 
+#autocast_overlay .ac-tag.is-off {
+    background: transparent;
+    color: var(--ac-slate);
+    border: 1px solid var(--ac-line);
+}
+
+#autocast_overlay .ac-row.is-off .ac-name,
+#autocast_overlay .ac-row.is-off .ac-strip {
+    opacity: 0.55;
+}
+
 #autocast_overlay .ac-tabs {
     overflow-x: auto;
     scrollbar-width: none;
